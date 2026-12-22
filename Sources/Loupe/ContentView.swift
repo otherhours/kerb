@@ -24,7 +24,7 @@ struct ContentView: View {
                         .background(.regularMaterial, in: Capsule())
                         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
                         .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
-                        .padding(.bottom, 18)
+                        .padding(.bottom, model.viewMode == .queue ? 84 : 18)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -63,7 +63,7 @@ struct ContentView: View {
 
     private var sidebar: some View {
         List {
-            Section("Filters") {
+            Section("Views") {
                 ForEach(SidebarFilter.allCases) { f in
                     Button {
                         model.filter = f
@@ -122,7 +122,7 @@ struct ContentView: View {
                 Text("Folders")
             }
 
-            Section("Filing & Scan") {
+            Section("Filing & Skip") {
                 HStack {
                     Text("Archive:")
                         .font(.caption)
@@ -151,6 +151,15 @@ struct ContentView: View {
                     .font(.caption)
                     .onChange(of: model.hideScrubbed) { _, _ in model.reload() }
 
+                if model.totalSkippedInLoadedFolders > 0 {
+                    Button("Reset \(model.totalSkippedInLoadedFolders) Skipped") {
+                        model.resetAllSkipped()
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                }
+
                 if model.isScanning {
                     VStack(alignment: .leading, spacing: 4) {
                         ProgressView(value: Double(model.scannedCount), total: Double(max(1, model.scanTotal)))
@@ -171,12 +180,12 @@ struct ContentView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
-            Picker("View", selection: $model.viewMode) {
-                Image(systemName: "square.grid.2x2").tag(ViewMode.grid)
-                Image(systemName: "rectangle.and.text.magnifyingglass").tag(ViewMode.loupe)
+            Picker("Mode", selection: $model.viewMode) {
+                Label("Queue", systemImage: "rectangle.stack").tag(ViewMode.queue)
+                Label("Grid", systemImage: "square.grid.2x2").tag(ViewMode.grid)
             }
             .pickerStyle(.segmented)
-            .help("Switch between Grid and Loupe view (Space)")
+            .help("Switch between Action Queue and Grid view (⌥Space)")
         }
 
         if model.viewMode == .grid {
@@ -191,7 +200,7 @@ struct ContentView: View {
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }
-                .help("Thumbnail size (drag right for 1-up or 2-up readable previews)")
+                .help("Thumbnail size (drag right for full-width 1-column previews)")
             }
         }
 
@@ -211,12 +220,14 @@ struct ContentView: View {
             }
             .frame(width: 130)
 
-            Menu {
-                Button("Select All Visible") { model.selectAllVisible() }
-                Button("Select UI / Chat Screenshots") { model.selectUIChat() }
-                Button("Clear Selection") { model.clearSelection() }
-            } label: {
-                Label("Select", systemImage: "checkmark.circle")
+            if model.viewMode == .grid {
+                Menu {
+                    Button("Select All Visible") { model.selectAllVisible() }
+                    Button("Select UI / Chat Screenshots") { model.selectUIChat() }
+                    Button("Clear Selection") { model.clearSelection() }
+                } label: {
+                    Label("Select", systemImage: "checkmark.circle")
+                }
             }
 
             Button {
@@ -245,24 +256,52 @@ struct ContentView: View {
         } else {
             let visible = model.filteredItems
             if visible.isEmpty {
-                ContentUnavailableView(
-                    "No Matching Images",
-                    systemImage: "photo.on.rectangle.angled",
-                    description: Text(model.searchQuery.isEmpty
-                        ? "Try a different filter or add another folder."
-                        : "No filenames or OCR text matched “\(model.searchQuery)”.")
-                )
+                queueClearState
             } else {
                 switch model.viewMode {
+                case .queue:
+                    if let active = model.activeItem {
+                        ActionQueueView(item: active, remainingCount: visible.count)
+                    }
                 case .grid:
                     gridView(visible)
-                case .loupe:
-                    if let active = model.activeItem {
-                        LoupeTriageView(item: active)
-                    }
                 }
             }
         }
+    }
+
+    private var queueClearState: some View {
+        let skippedCount = model.totalSkippedInLoadedFolders
+        return VStack(spacing: 14) {
+            Image(systemName: model.filter == .skipped ? "forward.end" : "checkmark.circle")
+                .font(.system(size: 52, weight: .light))
+                .foregroundStyle(model.filter == .skipped ? Color.secondary : Color.green)
+            Text(model.filter == .skipped ? "No Skipped Images" : "Queue Clear")
+                .font(.title2.weight(.semibold))
+            Text(model.filter == .skipped
+                ? "Images you permanently skip from the queue will show up here so you can revisit them anytime."
+                : "Everything in this view has been handled\(skippedCount > 0 ? " (\(skippedCount) skipped permanently)" : "").")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+            HStack(spacing: 10) {
+                if skippedCount > 0 && model.filter != .skipped {
+                    Button("Review Skipped (\(skippedCount))") {
+                        model.filter = .skipped
+                    }
+                    Button("Reset Skipped") {
+                        model.resetAllSkipped()
+                    }
+                }
+                if model.filter != .all {
+                    Button("Back to Queue") { model.filter = .all }
+                }
+                Button("Add Folder…") { model.pickFolders() }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(40)
     }
 
     private var emptyState: some View {
@@ -270,13 +309,13 @@ struct ContentView: View {
             Image(systemName: "viewfinder.circle")
                 .font(.system(size: 56, weight: .light))
                 .foregroundStyle(.secondary)
-            Text("Pick a screenshot folder to start triaging")
+            Text("Pick a screenshot folder to start your queue")
                 .font(.title2.weight(.semibold))
-            Text("Loupe scans images 100% locally with Apple Vision OCR to flag receipts, statements, throwaway UI/chat screenshots, and PII before you keep or trash them.")
+            Text("Loupe auto-selects one full-size image at a time, runs offline Vision OCR to flag receipts, statements, and PII, and lets you file, scrub, trash, or permanently skip each one.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
+                .frame(maxWidth: 480)
             HStack(spacing: 12) {
                 Button("Add Folder…") { model.pickFolders() }
                     .buttonStyle(.borderedProminent)
@@ -333,25 +372,35 @@ struct ContentView: View {
                 singleColumn: singleColumn
             )
             .onTapGesture(count: 2) {
-                model.openInLoupe(item)
+                model.openInQueue(item)
             }
             .onTapGesture {
                 handleTileClick(item, in: visible)
             }
             .contextMenu {
-                Button("Inspect in Loupe") { model.openInLoupe(item) }
+                Button("Open in Queue") { model.openInQueue(item) }
                 Button("Scrub PII…") {
                     model.activeURL = item.url
                     model.openScrubSheet()
                 }
                 Divider()
-                ForEach(FilingDestination.allCases) { dest in
-                    Button("File to \(dest.rawValue)") {
+                ForEach(model.allDestinations) { dest in
+                    Button("File to \(dest.name)") {
                         model.selection = [item.url]
-                        model.fileActiveOrSelected(into: dest)
+                        model.fileActiveOrSelected(intoFolderNamed: dest.name)
                     }
                 }
                 Divider()
+                if model.isSkipped(item) {
+                    Button("Un-skip (Return to Queue)") {
+                        model.unskip(item)
+                    }
+                } else {
+                    Button("Skip Permanently") {
+                        model.selection = [item.url]
+                        model.skipActiveOrSelected()
+                    }
+                }
                 Button("Reveal in Finder") {
                     model.activeURL = item.url
                     model.revealInFinder()
@@ -369,11 +418,18 @@ struct ContentView: View {
             Text("\(model.selection.count) selected")
                 .font(.callout.weight(.semibold))
             Spacer()
-            ForEach(FilingDestination.allCases) { dest in
+            ForEach(model.allDestinations) { dest in
                 Button {
-                    model.fileActiveOrSelected(into: dest)
+                    model.fileActiveOrSelected(intoFolderNamed: dest.name)
                 } label: {
-                    Label(dest.rawValue, systemImage: dest.systemImage)
+                    Label(dest.name, systemImage: dest.systemImage)
+                }
+            }
+            if model.filter != .skipped {
+                Button {
+                    model.skipActiveOrSelected()
+                } label: {
+                    Label("Skip", systemImage: "forward.end")
                 }
             }
             if model.selection.count == 1 {
@@ -434,136 +490,30 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Inline Quick Preview Pane
+// MARK: - Single-Photo Action Queue View
 
-struct InlinePreviewPane: View {
+struct ActionQueueView: View {
     @EnvironmentObject private var model: AppModel
     let item: ImageItem
-
-    @State private var fullImage: CGImage?
-    @State private var actualSize = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.fileName)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    HStack(spacing: 6) {
-                        Text(Formatting.fileSize(item.fileSize))
-                        if let scan = item.scan {
-                            Text("·")
-                            Text("\(scan.pixelWidth)×\(scan.pixelHeight)")
-                            Text("·")
-                            Text(scan.bucket.label)
-                            if scan.hasPII {
-                                Text("·")
-                                Text("PII \(scan.totalPIICount)")
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }
-                    .controlSize(.small)
-                Button("Loupe") { model.openInLoupe(item) }
-                    .controlSize(.small)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.bar)
-
-            Divider()
-
-            ZStack {
-                Color(nsColor: .underPageBackgroundColor)
-                if let cg = fullImage {
-                    if actualSize {
-                        ScrollView([.horizontal, .vertical]) {
-                            Image(decorative: cg, scale: 1.0)
-                                .padding(12)
-                        }
-                    } else {
-                        Image(decorative: cg, scale: 1.0)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .padding(12)
-                    }
-                } else {
-                    ProgressView()
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onTapGesture(count: 2) { actualSize.toggle() }
-
-            Divider()
-
-            HStack(spacing: 8) {
-                ForEach(FilingDestination.allCases) { dest in
-                    Button {
-                        model.selection = [item.url]
-                        model.fileActiveOrSelected(into: dest)
-                    } label: {
-                        Label(dest.rawValue, systemImage: dest.systemImage)
-                    }
-                    .controlSize(.small)
-                }
-                Button {
-                    model.activeURL = item.url
-                    model.openScrubSheet()
-                } label: {
-                    Label("Scrub", systemImage: "shield.lefthalf.filled")
-                }
-                .controlSize(.small)
-                Spacer()
-                Button(role: .destructive) {
-                    model.selection = [item.url]
-                    model.trashActiveOrSelected()
-                } label: {
-                    Label("Trash", systemImage: "trash")
-                }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.bar)
-        }
-        .task(id: item.url) {
-            actualSize = false
-            let url = item.url
-            fullImage = await Task.detached(priority: .userInitiated) {
-                try? PIIScrubber.loadCleanImage(url: url)
-            }.value
-        }
-    }
-}
-
-// MARK: - Loupe Triage View
-
-struct LoupeTriageView: View {
-    @EnvironmentObject private var model: AppModel
-    let item: ImageItem
+    let remainingCount: Int
 
     @State private var fullImage: CGImage?
     @State private var actualSize = false
     @State private var showOCR = false
+    @State private var showAddAction = false
+    @State private var newActionName = ""
     @FocusState private var isFocused: Bool
 
     var body: some View {
         HSplitView {
             VStack(spacing: 0) {
+                queueHeader
+                Divider()
                 canvas
                 Divider()
-                triageBar
+                actionBar
             }
-            .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
 
             inspector
                 .frame(minWidth: 250, idealWidth: 280, maxWidth: 340)
@@ -573,6 +523,7 @@ struct LoupeTriageView: View {
         .focused($isFocused)
         .onAppear { isFocused = true }
         .onKeyPress { press in
+            guard !showAddAction else { return .ignored }
             switch press.key {
             case .leftArrow:
                 model.step(by: -1)
@@ -584,16 +535,11 @@ struct LoupeTriageView: View {
                 model.trashActiveOrSelected()
                 return .handled
             case .space:
-                model.toggleViewMode()
-                return .handled
-            case "r":
-                model.fileActiveOrSelected(into: .receipts)
-                return .handled
-            case "t":
-                model.fileActiveOrSelected(into: .statements)
-                return .handled
-            case "k":
-                model.fileActiveOrSelected(into: .keep)
+                if model.filter != .skipped {
+                    model.skipActiveOrSelected()
+                } else {
+                    model.step(by: 1)
+                }
                 return .handled
             case "s":
                 model.openScrubSheet()
@@ -601,18 +547,76 @@ struct LoupeTriageView: View {
             case "o":
                 model.revealInFinder()
                 return .handled
+            case "g":
+                model.viewMode = .grid
+                return .handled
+            case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+                if let digit = Int(String(press.characters)) {
+                    model.fileByShortcutIndex(digit - 1)
+                    return .handled
+                }
+                return .ignored
             default:
                 return .ignored
             }
         }
         .task(id: item.url) {
             actualSize = false
-            isFocused = true
+            if !showAddAction { isFocused = true }
             let url = item.url
             fullImage = await Task.detached(priority: .userInitiated) {
                 try? PIIScrubber.loadCleanImage(url: url)
             }.value
         }
+    }
+
+    private var queueHeader: some View {
+        let totalProgress = max(1, remainingCount + model.sessionHandledCount)
+        let skipped = model.totalSkippedInLoadedFolders
+        return HStack(spacing: 12) {
+            Text(model.filter == .skipped ? "Skipped Review" : "Action Queue")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            Text("\(remainingCount) remaining")
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+
+            if model.sessionHandledCount > 0 {
+                Text("· \(model.sessionHandledCount) done this session")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            if skipped > 0 {
+                Text("· \(skipped) skipped")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            ProgressView(value: Double(model.sessionHandledCount), total: Double(totalProgress))
+                .frame(maxWidth: 180)
+
+            Spacer()
+
+            Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }
+                .controlSize(.small)
+
+            Button {
+                showAddAction = true
+            } label: {
+                Label("Actions…", systemImage: "plus.circle")
+            }
+            .controlSize(.small)
+            .popover(isPresented: $showAddAction) {
+                customActionsPopover
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
     }
 
     private var canvas: some View {
@@ -629,7 +633,7 @@ struct LoupeTriageView: View {
                     Image(decorative: cg, scale: 1.0)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                        .padding(20)
+                        .padding(16)
                 }
             } else {
                 ProgressView()
@@ -639,37 +643,47 @@ struct LoupeTriageView: View {
         .onTapGesture(count: 2) { actualSize.toggle() }
     }
 
-    private var triageBar: some View {
-        HStack(spacing: 10) {
+    private var actionBar: some View {
+        HStack(spacing: 8) {
             Button { model.step(by: -1) } label: {
                 Image(systemName: "chevron.left")
             }
-            .keyboardShortcut(.leftArrow, modifiers: [])
             .help("Previous (←)")
 
-            Button { model.step(by: 1) } label: {
-                Image(systemName: "chevron.right")
-            }
-            .keyboardShortcut(.rightArrow, modifiers: [])
-            .help("Next (→)")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(model.allDestinations.enumerated()), id: \.element.id) { idx, dest in
+                        let keyHint = idx < 9 ? "\(idx + 1) " : ""
+                        Button {
+                            model.fileActiveOrSelected(intoFolderNamed: dest.name)
+                        } label: {
+                            Label("\(keyHint)\(dest.name)", systemImage: dest.systemImage)
+                        }
+                    }
 
-            Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }
-                .controlSize(.small)
-
-            Spacer()
-
-            ForEach(FilingDestination.allCases) { dest in
-                Button {
-                    model.fileActiveOrSelected(into: dest)
-                } label: {
-                    Label("\(dest.rawValue) (\(dest.shortcutHint))", systemImage: dest.systemImage)
+                    Button {
+                        model.openScrubSheet()
+                    } label: {
+                        Label("S Scrub", systemImage: "shield.lefthalf.filled")
+                    }
                 }
             }
 
-            Button {
-                model.openScrubSheet()
-            } label: {
-                Label("Scrub (S)", systemImage: "shield.lefthalf.filled")
+            Spacer(minLength: 4)
+
+            if model.isSkipped(item) {
+                Button {
+                    model.unskip(item)
+                } label: {
+                    Label("Un-skip", systemImage: "arrow.uturn.left")
+                }
+            } else {
+                Button {
+                    model.skipActiveOrSelected()
+                } label: {
+                    Label("Skip (Space)", systemImage: "forward.end.fill")
+                }
+                .help("Permanently skip this photo from the Action Queue")
             }
 
             Button(role: .destructive) {
@@ -683,6 +697,49 @@ struct LoupeTriageView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.bar)
+    }
+
+    private var customActionsPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Custom Queue Actions")
+                .font(.headline)
+            Text("Each action files the current photo into a subfolder under your archive destination and auto-advances.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack {
+                TextField("e.g. Taxes, Medical, Work", text: $newActionName)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { addNewAction() }
+                Button("Add") { addNewAction() }
+                    .disabled(newActionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if !model.customDestinations.isEmpty {
+                Divider()
+                ForEach(model.customDestinations, id: \.self) { name in
+                    HStack {
+                        Label(name, systemImage: "folder.fill")
+                            .font(.callout)
+                        Spacer()
+                        Button {
+                            model.removeCustomDestination(name)
+                        } label: {
+                            Image(systemName: "trash")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 300)
+    }
+
+    private func addNewAction() {
+        model.addCustomDestination(newActionName)
+        newActionName = ""
     }
 
     private var inspector: some View {
@@ -725,7 +782,7 @@ struct LoupeTriageView: View {
                             Text(scan.piiSummary)
                                 .font(.caption)
                                 .foregroundStyle(.orange)
-                            Text("Counts only — raw values are hidden here. Open Scrub PII (S) to review and redact.")
+                            Text("Counts only — press S to preview and redact (or scrub & file in one step).")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         } else {
@@ -765,16 +822,136 @@ struct LoupeTriageView: View {
                 Button {
                     model.revealInFinder()
                 } label: {
-                    Label("Reveal in Finder", systemImage: "arrow.up.right.square")
+                    Label("Reveal in Finder (O)", systemImage: "arrow.up.right.square")
                 }
                 .controlSize(.small)
 
-                Text("Keys: ←/→ move · R Receipts · T Statements · K Keep · S Scrub PII · O Finder · ⌫ Trash · Space Grid · ⌘Z Undo")
+                Text("Keys: 1–9 file actions · S scrub · Space permanent skip · ⌫ trash · ←/→ browse · G grid · ⌘Z undo")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .padding(.top, 8)
+                    .padding(.top, 6)
             }
             .padding(16)
+        }
+    }
+}
+
+// MARK: - Inline Quick Preview Pane (Grid mode)
+
+struct InlinePreviewPane: View {
+    @EnvironmentObject private var model: AppModel
+    let item: ImageItem
+
+    @State private var fullImage: CGImage?
+    @State private var actualSize = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.fileName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HStack(spacing: 6) {
+                        Text(Formatting.fileSize(item.fileSize))
+                        if let scan = item.scan {
+                            Text("·")
+                            Text("\(scan.pixelWidth)×\(scan.pixelHeight)")
+                            Text("·")
+                            Text(scan.bucket.label)
+                            if scan.hasPII {
+                                Text("·")
+                                Text("PII \(scan.totalPIICount)")
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }
+                    .controlSize(.small)
+                Button("Open in Queue") { model.openInQueue(item) }
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.bar)
+
+            Divider()
+
+            ZStack {
+                Color(nsColor: .underPageBackgroundColor)
+                if let cg = fullImage {
+                    if actualSize {
+                        ScrollView([.horizontal, .vertical]) {
+                            Image(decorative: cg, scale: 1.0)
+                                .padding(12)
+                        }
+                    } else {
+                        Image(decorative: cg, scale: 1.0)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .padding(12)
+                    }
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onTapGesture(count: 2) { actualSize.toggle() }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                ForEach(model.allDestinations) { dest in
+                    Button {
+                        model.selection = [item.url]
+                        model.fileActiveOrSelected(intoFolderNamed: dest.name)
+                    } label: {
+                        Label(dest.name, systemImage: dest.systemImage)
+                    }
+                    .controlSize(.small)
+                }
+                Button {
+                    model.activeURL = item.url
+                    model.openScrubSheet()
+                } label: {
+                    Label("Scrub", systemImage: "shield.lefthalf.filled")
+                }
+                .controlSize(.small)
+                Spacer()
+                if !model.isSkipped(item) {
+                    Button {
+                        model.selection = [item.url]
+                        model.skipActiveOrSelected()
+                    } label: {
+                        Label("Skip", systemImage: "forward.end")
+                    }
+                    .controlSize(.small)
+                }
+                Button(role: .destructive) {
+                    model.selection = [item.url]
+                    model.trashActiveOrSelected()
+                } label: {
+                    Label("Trash", systemImage: "trash")
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.bar)
+        }
+        .task(id: item.url) {
+            actualSize = false
+            let url = item.url
+            fullImage = await Task.detached(priority: .userInitiated) {
+                try? PIIScrubber.loadCleanImage(url: url)
+            }.value
         }
     }
 }

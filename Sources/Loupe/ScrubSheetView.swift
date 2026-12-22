@@ -21,7 +21,7 @@ struct ScrubSheetView: View {
             Divider()
             footer
         }
-        .frame(minWidth: 940, minHeight: 620)
+        .frame(minWidth: 960, minHeight: 640)
         .task(id: options) {
             await runPreview()
         }
@@ -126,17 +126,33 @@ struct ScrubSheetView: View {
     }
 
     private var footer: some View {
-        HStack {
-            Text("OCR can miss blurry/handwritten text, faces, signatures, and QR/barcodes — always spot-check before uploading.")
+        HStack(spacing: 8) {
+            Text("OCR can miss blurry/handwritten text, faces, signatures, and QR/barcodes.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             Spacer()
             if isProcessing {
                 ProgressView()
                     .controlSize(.small)
-                    .padding(.trailing, 8)
+                    .padding(.trailing, 4)
             }
-            Button("Save Scrubbed Copy") {
+
+            Menu("Scrub, File & Trash Original") {
+                ForEach(model.allDestinations) { dest in
+                    Button("→ \(dest.name)") {
+                        guard let outcome else { return }
+                        model.saveScrubbed(
+                            source: item,
+                            redactedImage: outcome.redactedImage,
+                            filingFolder: dest.name,
+                            trashOriginal: true
+                        )
+                    }
+                }
+            }
+            .disabled(outcome == nil || isProcessing)
+
+            Button("Save Copy") {
                 guard let outcome else { return }
                 model.saveScrubbed(source: item, redactedImage: outcome.redactedImage, trashOriginal: false)
             }

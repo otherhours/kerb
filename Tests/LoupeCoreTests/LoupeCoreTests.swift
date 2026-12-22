@@ -88,6 +88,53 @@ final class LoupeCoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: src.path))
     }
 
+    func testSkipStorePersistsAcrossInstancesAndSupportsUndo() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loupe-skip-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let storeURL = tmp.appendingPathComponent("skipped.json")
+        let photoURL = tmp.appendingPathComponent("context-shot.png")
+        try Data("img".utf8).write(to: photoURL)
+
+        let store = SkipStore(fileURL: storeURL)
+        XCTAssertFalse(store.isSkipped(photoURL))
+        store.skip(photoURL)
+        XCTAssertTrue(store.isSkipped(photoURL))
+
+        // Reload from disk to verify persistence across launches.
+        let reloaded = SkipStore(fileURL: storeURL)
+        XCTAssertTrue(reloaded.isSkipped(photoURL))
+        XCTAssertEqual(reloaded.count, 1)
+
+        let organizer = FileOrganizer()
+        organizer.recordSkip(photoURL)
+        let undone = try organizer.undoLast()
+        XCTAssertEqual(undone?.kind, .skip)
+        reloaded.unskip(photoURL)
+        XCTAssertFalse(reloaded.isSkipped(photoURL))
+
+        reloaded.skip(photoURL)
+        reloaded.resetAll()
+        XCTAssertEqual(reloaded.count, 0)
+    }
+
+    func testFileOrganizerSupportsCustomFolderDestination() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loupe-custom-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let src = tmp.appendingPathComponent("form.png")
+        try Data("tax".utf8).write(to: src)
+
+        let organizer = FileOrganizer()
+        let record = try organizer.file(src, intoFolderNamed: "Taxes", archiveRoot: tmp)
+        XCTAssertEqual(record.movedURL.deletingLastPathComponent().lastPathComponent, "Taxes")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: record.movedURL.path))
+    }
+
     func testPIIScrubberEndToEndAndStripsGPSMetadata() throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("loupe-scrub-\(UUID().uuidString)", isDirectory: true)

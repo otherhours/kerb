@@ -8,9 +8,9 @@ struct LoupeApp: App {
         WindowGroup("Loupe") {
             ContentView()
                 .environmentObject(model)
-                .frame(minWidth: 920, minHeight: 600)
+                .frame(minWidth: 960, minHeight: 640)
         }
-        .defaultSize(width: 1280, height: 840)
+        .defaultSize(width: 1320, height: 860)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Open Folder…") {
@@ -25,13 +25,17 @@ struct LoupeApp: App {
                 .keyboardShortcut("z", modifiers: .command)
                 .disabled(!model.canUndo)
             }
-            CommandMenu("Triage") {
-                Button(model.viewMode == .grid ? "Open Loupe View" : "Back to Grid View") {
+            CommandMenu("Queue") {
+                Button(model.viewMode == .queue ? "Switch to Grid View" : "Switch to Action Queue") {
                     model.toggleViewMode()
                 }
                 .keyboardShortcut(" ", modifiers: [.option])
 
                 Divider()
+
+                Button("Skip Permanently") { model.skipActiveOrSelected() }
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
+                    .disabled(model.actionTargetItems.isEmpty || model.filter == .skipped)
 
                 Button("File to Receipts") { model.fileActiveOrSelected(into: .receipts) }
                     .keyboardShortcut("1", modifiers: .command)

@@ -4,8 +4,8 @@ import LoupeCore
 import SwiftUI
 
 enum ViewMode: String, CaseIterable, Identifiable {
+    case queue
     case grid
-    case loupe
     var id: String { rawValue }
 }
 
@@ -17,30 +17,33 @@ enum SidebarFilter: String, CaseIterable, Identifiable {
     case document
     case image
     case unscanned
+    case skipped
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .all: return "All Images"
+        case .all: return "Queue"
         case .financial: return "Receipts & Statements"
         case .uiChat: return "UI / Chat"
         case .hasPII: return "Contains PII"
         case .document: return "Documents"
         case .image: return "Other Images"
         case .unscanned: return "Unscanned"
+        case .skipped: return "Skipped"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .all: return "square.grid.2x2"
+        case .all: return "tray.full"
         case .financial: return "receipt"
         case .uiChat: return "macwindow"
         case .hasPII: return "exclamationmark.shield"
         case .document: return "doc.plaintext"
         case .image: return "photo"
         case .unscanned: return "clock"
+        case .skipped: return "forward.end"
         }
     }
 }
@@ -63,17 +66,25 @@ enum SortOrder: String, CaseIterable, Identifiable {
     }
 }
 
+struct QueueDestination: Identifiable, Hashable {
+    let name: String
+    let systemImage: String
+    let isCustom: Bool
+    var id: String { name }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var folders: [URL] = []
     @Published var customArchiveRoot: URL?
+    @Published var customDestinations: [String] = []
     @Published var includeSubfolders = false
     @Published var hideScrubbed = false
     @Published var thumbnailSize: Double = 320
     @Published var showPreviewPane = false
 
     @Published var items: [ImageItem] = []
-    @Published var viewMode: ViewMode = .grid
+    @Published var viewMode: ViewMode = .queue
     @Published var filter: SidebarFilter = .all
     @Published var sortOrder: SortOrder = .newest
     @Published var searchQuery = ""
@@ -83,6 +94,7 @@ final class AppModel: ObservableObject {
     @Published var isScanning = false
     @Published var scannedCount = 0
     @Published var scanTotal = 0
+    @Published var sessionHandledCount = 0
 
     @Published var scrubSheetItem: ImageItem?
     @Published var toastMessage: String?
@@ -90,14 +102,17 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var canUndo = false
     @Published private(set) var undoTitle = "Undo"
+    @Published private(set) var skippedRevision = 0
 
     private let organizer = FileOrganizer()
+    private let skipStore = SkipStore()
     private let cache = ScanCache()
     private var scanTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
     private let foldersKey = "loupe.savedFolders"
     private let archiveKey = "loupe.archiveRoot"
+    private let customDestKey = "loupe.customDestinations"
 
     init() {
         restorePreferences()
@@ -106,11 +121,42 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var allDestinations: [QueueDestination] {
+        var list = FilingDestination.allCases.map {
+            QueueDestination(name: $0.rawValue, systemImage: $0.systemImage, isCustom: false)
+        }
+        for name in customDestinations {
+            if !list.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                list.append(QueueDestination(name: name, systemImage: "folder.fill", isCustom: true))
+            }
+        }
+        return list
+    }
+
+    var totalSkippedInLoadedFolders: Int {
+        _ = skippedRevision
+        return items.filter { skipStore.isSkipped($0.url) }.count
+    }
+
+    func isSkipped(_ item: ImageItem) -> Bool {
+        _ = skippedRevision
+        return skipStore.isSkipped(item.url)
+    }
+
     var filteredItems: [ImageItem] {
+        _ = skippedRevision
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = items.filter { item in
+            let itemSkipped = skipStore.isSkipped(item.url)
+            if filter == .skipped {
+                guard itemSkipped else { return false }
+            } else if itemSkipped {
+                // Permanently skipped items stay out of the queue and regular views.
+                return false
+            }
+
             switch filter {
-            case .all:
+            case .all, .skipped:
                 break
             case .financial:
                 guard let b = item.scan?.bucket, b == .receipt || b == .statement else { return false }
@@ -142,24 +188,39 @@ final class AppModel: ObservableObject {
     }
 
     func count(for filter: SidebarFilter) -> Int {
+        _ = skippedRevision
+        if filter == .skipped {
+            return items.filter { skipStore.isSkipped($0.url) }.count
+        }
+        let active = items.filter { !skipStore.isSkipped($0.url) }
         switch filter {
-        case .all: return items.count
-        case .financial: return items.filter { $0.scan?.bucket == .receipt || $0.scan?.bucket == .statement }.count
-        case .uiChat: return items.filter { $0.scan?.bucket == .uiChat }.count
-        case .hasPII: return items.filter { $0.scan?.hasPII == true }.count
-        case .document: return items.filter { $0.scan?.bucket == .document }.count
-        case .image: return items.filter { $0.scan?.bucket == .image }.count
-        case .unscanned: return items.filter { $0.scan == nil }.count
+        case .all: return active.count
+        case .financial: return active.filter { $0.scan?.bucket == .receipt || $0.scan?.bucket == .statement }.count
+        case .uiChat: return active.filter { $0.scan?.bucket == .uiChat }.count
+        case .hasPII: return active.filter { $0.scan?.hasPII == true }.count
+        case .document: return active.filter { $0.scan?.bucket == .document }.count
+        case .image: return active.filter { $0.scan?.bucket == .image }.count
+        case .unscanned: return active.filter { $0.scan == nil }.count
+        case .skipped: return 0
         }
     }
 
     var activeItem: ImageItem? {
-        guard let url = activeURL else { return filteredItems.first }
-        return items.first(where: { $0.url == url }) ?? filteredItems.first
+        let visible = filteredItems
+        guard !visible.isEmpty else { return nil }
+        if let url = activeURL, let match = visible.first(where: { $0.url == url }) {
+            return match
+        }
+        return visible.first
+    }
+
+    var activeIndex: Int? {
+        guard let item = activeItem else { return nil }
+        return filteredItems.firstIndex(where: { $0.url == item.url })
     }
 
     var activeOrFirstSelected: ImageItem? {
-        if viewMode == .loupe, let item = activeItem {
+        if viewMode == .queue, let item = activeItem {
             return item
         }
         if let first = filteredItems.first(where: { selection.contains($0.url) }) {
@@ -169,7 +230,7 @@ final class AppModel: ObservableObject {
     }
 
     var actionTargetItems: [ImageItem] {
-        if viewMode == .loupe {
+        if viewMode == .queue {
             return activeItem.map { [$0] } ?? []
         }
         let selected = filteredItems.filter { selection.contains($0.url) }
@@ -179,7 +240,7 @@ final class AppModel: ObservableObject {
         return activeItem.map { [$0] } ?? []
     }
 
-    // MARK: - Folders & Preferences
+    // MARK: - Folders, Custom Actions & Preferences
 
     func pickFolders() {
         let panel = NSOpenPanel()
@@ -201,13 +262,32 @@ final class AppModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         customArchiveRoot = url.standardizedFileURL
         persistPreferences()
-        showToast("Filing to \(url.lastPathComponent)/{Receipts,Statements,Keep}")
+        showToast("Filing into \(url.lastPathComponent)/<Action>")
     }
 
     func clearArchiveRoot() {
         customArchiveRoot = nil
         persistPreferences()
         showToast("Filing into subfolders of each source folder")
+    }
+
+    func addCustomDestination(_ rawName: String) {
+        let cleaned = rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+        guard !cleaned.isEmpty else { return }
+        if allDestinations.contains(where: { $0.name.caseInsensitiveCompare(cleaned) == .orderedSame }) {
+            showToast("“\(cleaned)” already exists")
+            return
+        }
+        customDestinations.append(cleaned)
+        persistPreferences()
+        showToast("Added action → \(cleaned)")
+    }
+
+    func removeCustomDestination(_ name: String) {
+        customDestinations.removeAll { $0 == name }
+        persistPreferences()
     }
 
     func addFolders(_ urls: [URL]) {
@@ -238,6 +318,7 @@ final class AppModel: ObservableObject {
     private func persistPreferences() {
         UserDefaults.standard.set(folders.map(\.path), forKey: foldersKey)
         UserDefaults.standard.set(customArchiveRoot?.path, forKey: archiveKey)
+        UserDefaults.standard.set(customDestinations, forKey: customDestKey)
     }
 
     private func restorePreferences() {
@@ -248,6 +329,9 @@ final class AppModel: ObservableObject {
         if let archivePath = UserDefaults.standard.string(forKey: archiveKey),
            FileManager.default.fileExists(atPath: archivePath) {
             customArchiveRoot = URL(fileURLWithPath: archivePath).standardizedFileURL
+        }
+        if let saved = UserDefaults.standard.stringArray(forKey: customDestKey) {
+            customDestinations = saved
         }
     }
 
@@ -267,11 +351,7 @@ final class AppModel: ObservableObject {
         items = enumerated
         let validURLs = Set(enumerated.map(\.url))
         selection = selection.intersection(validURLs)
-        if let active = activeURL, !validURLs.contains(active) {
-            activeURL = filteredItems.first?.url
-        } else if activeURL == nil {
-            activeURL = filteredItems.first?.url
-        }
+        ensureValidActiveURL()
 
         guard !enumerated.isEmpty else {
             isScanning = false
@@ -333,25 +413,29 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func ensureValidActiveURL() {
+        let visible = filteredItems
+        if let active = activeURL, visible.contains(where: { $0.url == active }) {
+            return
+        }
+        activeURL = visible.first?.url
+    }
+
     // MARK: - Navigation & Selection
 
     func toggleViewMode() {
-        if viewMode == .grid {
-            if activeURL == nil {
-                activeURL = activeOrFirstSelected?.url
-            }
-            if activeURL != nil {
-                viewMode = .loupe
-            }
-        } else {
+        if viewMode == .queue {
             viewMode = .grid
+        } else {
+            ensureValidActiveURL()
+            viewMode = .queue
         }
     }
 
-    func openInLoupe(_ item: ImageItem) {
+    func openInQueue(_ item: ImageItem) {
         activeURL = item.url
         selection = [item.url]
-        viewMode = .loupe
+        viewMode = .queue
     }
 
     func step(by offset: Int) {
@@ -384,7 +468,40 @@ final class AppModel: ObservableObject {
         selection.removeAll()
     }
 
-    // MARK: - File Actions
+    // MARK: - Queue Actions (Skip, File, Trash, Scrub, Undo)
+
+    func skipActiveOrSelected() {
+        let targets = actionTargetItems
+        guard !targets.isEmpty else { return }
+        let nextCandidate = nextURLAfterRemoving(targets.map(\.url))
+
+        for item in targets {
+            skipStore.skip(item.url)
+            organizer.recordSkip(item.url)
+            selection.remove(item.url)
+        }
+        skippedRevision += 1
+        sessionHandledCount += targets.count
+        syncUndoState()
+        activeURL = nextCandidate
+        showToast(targets.count == 1 ? "Skipped permanently" : "Skipped \(targets.count) images permanently")
+    }
+
+    func unskip(_ item: ImageItem) {
+        let nextCandidate = nextURLAfterRemoving([item.url])
+        skipStore.unskip(item.url)
+        skippedRevision += 1
+        activeURL = nextCandidate
+        showToast("Returned \(item.fileName) to Queue")
+    }
+
+    func resetAllSkipped() {
+        skipStore.resetAll()
+        skippedRevision += 1
+        filter = .all
+        ensureValidActiveURL()
+        showToast("Cleared permanent skip list")
+    }
 
     func trashActiveOrSelected() {
         let targets = actionTargetItems
@@ -402,6 +519,7 @@ final class AppModel: ObservableObject {
                 lastError = "Could not trash \(item.fileName): \(error.localizedDescription)"
             }
         }
+        sessionHandledCount += moved
         syncUndoState()
         activeURL = nextCandidate
         if moved > 0 {
@@ -409,7 +527,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func fileActiveOrSelected(into destination: FilingDestination) {
+    func fileActiveOrSelected(intoFolderNamed folderName: String) {
         let targets = actionTargetItems
         guard !targets.isEmpty else { return }
         let nextCandidate = nextURLAfterRemoving(targets.map(\.url))
@@ -418,7 +536,7 @@ final class AppModel: ObservableObject {
         for item in targets {
             let root = customArchiveRoot ?? item.sourceRoot
             do {
-                try organizer.file(item.url, into: destination, archiveRoot: root)
+                try organizer.file(item.url, intoFolderNamed: folderName, archiveRoot: root)
                 ThumbnailCache.shared.invalidate(for: item.url)
                 removeItemLocally(item.url)
                 moved += 1
@@ -426,20 +544,40 @@ final class AppModel: ObservableObject {
                 lastError = "Could not move \(item.fileName): \(error.localizedDescription)"
             }
         }
+        sessionHandledCount += moved
         syncUndoState()
         activeURL = nextCandidate
         if moved > 0 {
-            showToast("Filed \(moved) image(s) → \(destination.rawValue)")
+            showToast("Filed \(moved) image(s) → \(folderName)")
         }
+    }
+
+    func fileActiveOrSelected(into destination: FilingDestination) {
+        fileActiveOrSelected(intoFolderNamed: destination.rawValue)
+    }
+
+    func fileByShortcutIndex(_ index: Int) {
+        let dests = allDestinations
+        guard index >= 0, index < dests.count else { return }
+        fileActiveOrSelected(intoFolderNamed: dests[index].name)
     }
 
     func undoLastAction() {
         do {
             guard let record = try organizer.undoLast() else { return }
             syncUndoState()
-            showToast(record.actionDescription)
-            reload()
-            activeURL = record.movedURL.standardizedFileURL
+            if record.kind == .skip {
+                skipStore.unskip(record.originalURL)
+                skippedRevision += 1
+                sessionHandledCount = max(0, sessionHandledCount - 1)
+                activeURL = record.originalURL.standardizedFileURL
+                showToast(record.actionDescription)
+            } else {
+                sessionHandledCount = max(0, sessionHandledCount - 1)
+                showToast(record.actionDescription)
+                reload()
+                activeURL = record.movedURL.standardizedFileURL
+            }
         } catch {
             lastError = "Undo failed: \(error.localizedDescription)"
         }
@@ -452,24 +590,41 @@ final class AppModel: ObservableObject {
     func saveScrubbed(
         source: ImageItem,
         redactedImage: CGImage,
-        trashOriginal: Bool
+        filingFolder: String? = nil,
+        trashOriginal: Bool = false
     ) {
-        let dst = source.url
-            .deletingLastPathComponent()
-            .appendingPathComponent("\(source.stem).scrubbed.png")
-        let uniqueDst = FileOrganizer().uniqueDestinationURL(
-            in: dst.deletingLastPathComponent(),
-            fileName: dst.lastPathComponent
-        )
+        let nextCandidate = nextURLAfterRemoving([source.url])
+        let saveDir: URL
+        if let folderName = filingFolder {
+            let root = customArchiveRoot ?? source.sourceRoot
+            saveDir = root.appendingPathComponent(folderName, isDirectory: true)
+        } else {
+            saveDir = source.url.deletingLastPathComponent()
+        }
+        let targetName = "\(source.stem).scrubbed.png"
+        let uniqueDst = FileOrganizer().uniqueDestinationURL(in: saveDir, fileName: targetName)
+
         do {
             try PIIScrubber.saveCleanPNG(redactedImage, to: uniqueDst)
             scrubSheetItem = nil
             if trashOriginal {
                 try organizer.moveToTrash(source.url)
+                ThumbnailCache.shared.invalidate(for: source.url)
+                removeItemLocally(source.url)
+                sessionHandledCount += 1
                 syncUndoState()
-                showToast("Saved \(uniqueDst.lastPathComponent) & trashed original")
+                activeURL = nextCandidate
+                if let folderName = filingFolder {
+                    showToast("Scrubbed → \(folderName) & trashed original")
+                } else {
+                    showToast("Saved \(uniqueDst.lastPathComponent) & trashed original")
+                }
             } else {
-                showToast("Saved \(uniqueDst.lastPathComponent)")
+                if let folderName = filingFolder {
+                    showToast("Saved scrubbed copy → \(folderName)")
+                } else {
+                    showToast("Saved \(uniqueDst.lastPathComponent)")
+                }
             }
             reload()
         } catch {
@@ -517,7 +672,7 @@ final class AppModel: ObservableObject {
         toastTask?.cancel()
         toastMessage = message
         toastTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.8))
+            try? await Task.sleep(for: .seconds(2.6))
             if !Task.isCancelled {
                 self?.toastMessage = nil
             }

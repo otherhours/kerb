@@ -1,12 +1,25 @@
 import Foundation
 
+public enum UndoKind: Sendable {
+    case fileMove
+    case skip
+}
+
 public struct UndoRecord: Sendable {
+    public let kind: UndoKind
     public let originalURL: URL
     public let movedURL: URL
     public let actionDescription: String
+
+    public init(kind: UndoKind = .fileMove, originalURL: URL, movedURL: URL, actionDescription: String) {
+        self.kind = kind
+        self.originalURL = originalURL
+        self.movedURL = movedURL
+        self.actionDescription = actionDescription
+    }
 }
 
-/// Safe file operations (recoverable Trash, collision-free moves, and Undo restoration).
+/// Safe file operations (recoverable Trash, collision-free moves, custom folders, and Undo restoration).
 public final class FileOrganizer {
     private let fm: FileManager
     public private(set) var undoStack: [UndoRecord] = []
@@ -23,11 +36,23 @@ public final class FileOrganizer {
         undoStack.last?.actionDescription
     }
 
+    public func recordSkip(_ url: URL) {
+        undoStack.append(
+            UndoRecord(
+                kind: .skip,
+                originalURL: url,
+                movedURL: url,
+                actionDescription: "Skip \(url.lastPathComponent)"
+            )
+        )
+    }
+
     @discardableResult
     public func moveToTrash(_ url: URL) throws -> UndoRecord {
         var resulting: NSURL?
         try fm.trashItem(at: url, resultingItemURL: &resulting)
         let record = UndoRecord(
+            kind: .fileMove,
             originalURL: url,
             movedURL: (resulting as URL?) ?? url,
             actionDescription: "Trash \(url.lastPathComponent)"
@@ -42,14 +67,24 @@ public final class FileOrganizer {
         into destination: FilingDestination,
         archiveRoot: URL
     ) throws -> UndoRecord {
-        let folder = archiveRoot.appendingPathComponent(destination.rawValue, isDirectory: true)
+        try file(url, intoFolderNamed: destination.rawValue, archiveRoot: archiveRoot)
+    }
+
+    @discardableResult
+    public func file(
+        _ url: URL,
+        intoFolderNamed folderName: String,
+        archiveRoot: URL
+    ) throws -> UndoRecord {
+        let folder = archiveRoot.appendingPathComponent(folderName, isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let target = uniqueDestinationURL(in: folder, fileName: url.lastPathComponent)
         try fm.moveItem(at: url, to: target)
         let record = UndoRecord(
+            kind: .fileMove,
             originalURL: url,
             movedURL: target,
-            actionDescription: "Move \(url.lastPathComponent) → \(destination.rawValue)"
+            actionDescription: "Move \(url.lastPathComponent) → \(folderName)"
         )
         undoStack.append(record)
         return record
@@ -58,6 +93,14 @@ public final class FileOrganizer {
     @discardableResult
     public func undoLast() throws -> UndoRecord? {
         guard let record = undoStack.popLast() else { return nil }
+        if record.kind == .skip {
+            return UndoRecord(
+                kind: .skip,
+                originalURL: record.originalURL,
+                movedURL: record.originalURL,
+                actionDescription: "Un-skipped \(record.originalURL.lastPathComponent)"
+            )
+        }
         let parent = record.originalURL.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         let restoreURL = fm.fileExists(atPath: record.originalURL.path)
@@ -65,6 +108,7 @@ public final class FileOrganizer {
             : record.originalURL
         try fm.moveItem(at: record.movedURL, to: restoreURL)
         return UndoRecord(
+            kind: .fileMove,
             originalURL: record.originalURL,
             movedURL: restoreURL,
             actionDescription: "Restored \(restoreURL.lastPathComponent)"
