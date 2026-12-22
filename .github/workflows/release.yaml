@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_bump:
+        description: "Keep current Info.plist version (useful for initial v0.1.0 release)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: bump
+        env:
+          SKIP_BUMP: ${{ inputs.skip_bump }}
+        run: |
+          if [[ "$SKIP_BUMP" == "true" ]]; then
+            VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Resources/Info.plist)"
+          else
+            VERSION="$(./scripts/bump-version.sh)"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Commit version bump
+        if: ${{ !inputs.skip_bump }}
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Resources/Info.plist
+          git commit -m "chore(release): bump version to ${VERSION} [skip ci]"
+
+      - name: Install create-dmg
+        run: brew install create-dmg
+
+      - name: Test
+        run: swift test
+
+      - name: Build app
+        run: |
+          swift --version
+          ./scripts/build.sh
+
+      - name: Create DMG
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: ./scripts/create-dmg.sh
+
+      - name: Compute checksum
+        id: checksum
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          DMG="dist/loupe-${VERSION}.dmg"
+          SHA256="$(shasum -a 256 "$DMG" | awk '{print $1}')"
+          printf '%s  %s\n' "$SHA256" "loupe-${VERSION}.dmg" > "${DMG}.sha256"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Push commit and tag
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+          SKIP_BUMP: ${{ inputs.skip_bump }}
+        run: |
+          git tag "v${VERSION}"
+          if [[ "$SKIP_BUMP" != "true" ]]; then
+            git push origin main
+          fi
+          git push origin "v${VERSION}"
+
+      - name: Publish GitHub Release
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+          SHA256: ${{ steps.checksum.outputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          GENERATED="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="v${VERSION}" \
+            -f target_commitish="main" \
+            --jq .body)"
+
+          cat > release-notes.md <<EOF
+          ${GENERATED}
+
+          ## Verify download
+
+          \`\`\`text
+          SHA-256: ${SHA256}
+          \`\`\`
+
+          After downloading \`loupe-${VERSION}.dmg\` and \`loupe-${VERSION}.dmg.sha256\`, run:
+
+          \`\`\`bash
+          shasum -a 256 -c loupe-${VERSION}.dmg.sha256
+          \`\`\`
+
+          ## Install (ad-hoc signed)
+
+          \`\`\`bash
+          DMG="loupe-${VERSION}.dmg"
+          hdiutil attach "\$DMG" -nobrowse -quiet
+          cp -R "/Volumes/Loupe/Loupe.app" /Applications/
+          xattr -cr /Applications/Loupe.app
+          open /Applications/Loupe.app
+          hdiutil detach "/Volumes/Loupe" -quiet
+          \`\`\`
+
+          Or drag **Loupe** to Applications, then run: \`xattr -cr /Applications/Loupe.app && open /Applications/Loupe.app\`
+          EOF
+
+          gh release create "v${VERSION}" \
+            "dist/loupe-${VERSION}.dmg" \
+            "dist/loupe-${VERSION}.dmg.sha256" \
+            --title "Loupe v${VERSION}" \
+            --notes-file release-notes.md

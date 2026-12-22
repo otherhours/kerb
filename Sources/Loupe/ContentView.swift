@@ -1,0 +1,640 @@
+import AppKit
+import CoreGraphics
+import LoupeCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ContentView: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var isDropTargeted = false
+
+    var body: some View {
+        NavigationSplitView {
+            sidebar
+        } detail: {
+            ZStack(alignment: .bottom) {
+                mainArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if let toast = model.toastMessage {
+                    Text(toast)
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+                        .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
+                        .padding(.bottom, 18)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.18), value: model.toastMessage)
+        }
+        .toolbar { toolbarContent }
+        .sheet(item: $model.scrubSheetItem) { item in
+            ScrubSheetView(item: item)
+                .environmentObject(model)
+        }
+        .alert(
+            "Action Failed",
+            isPresented: Binding(
+                get: { model.lastError != nil },
+                set: { if !$0 { model.lastError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { model.lastError = nil }
+        } message: {
+            Text(model.lastError ?? "")
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleFolderDrop(providers)
+        }
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    // MARK: - Sidebar
+
+    private var sidebar: some View {
+        List {
+            Section("Filters") {
+                ForEach(SidebarFilter.allCases) { f in
+                    Button {
+                        model.filter = f
+                    } label: {
+                        HStack {
+                            Label(f.label, systemImage: f.systemImage)
+                            Spacer()
+                            Text("\(model.count(for: f))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, 2)
+                    .padding(.horizontal, 6)
+                    .background(
+                        model.filter == f ? Color.accentColor.opacity(0.16) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+                }
+            }
+
+            Section {
+                if model.folders.isEmpty {
+                    Text("No folders added yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.folders, id: \.self) { url in
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder")
+                                .foregroundStyle(.secondary)
+                            Text(url.lastPathComponent)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(url.path)
+                            Spacer()
+                            Button {
+                                model.removeFolder(url)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                Button {
+                    model.pickFolders()
+                } label: {
+                    Label("Add Folder…", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(.borderless)
+            } header: {
+                Text("Folders")
+            }
+
+            Section("Filing & Scan") {
+                HStack {
+                    Text("Archive:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(model.customArchiveRoot?.lastPathComponent ?? "Source subfolders") {
+                        model.pickArchiveRoot()
+                    }
+                    .buttonStyle(.link)
+                    .lineLimit(1)
+                    if model.customArchiveRoot != nil {
+                        Button {
+                            model.clearArchiveRoot()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Toggle("Include subfolders", isOn: $model.includeSubfolders)
+                    .font(.caption)
+                    .onChange(of: model.includeSubfolders) { _, _ in model.reload() }
+
+                Toggle("Hide .scrubbed files", isOn: $model.hideScrubbed)
+                    .font(.caption)
+                    .onChange(of: model.hideScrubbed) { _, _ in model.reload() }
+
+                if model.isScanning {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: Double(model.scannedCount), total: Double(max(1, model.scanTotal)))
+                        Text("Scanning offline \(model.scannedCount)/\(model.scanTotal)…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 4)
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .navigationSplitViewColumnWidth(min: 220, ideal: 245, max: 300)
+    }
+
+    // MARK: - Toolbar
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Picker("View", selection: $model.viewMode) {
+                Image(systemName: "square.grid.2x2").tag(ViewMode.grid)
+                Image(systemName: "rectangle.and.text.magnifyingglass").tag(ViewMode.loupe)
+            }
+            .pickerStyle(.segmented)
+            .help("Switch between Grid and Loupe view (Space)")
+        }
+
+        if model.viewMode == .grid {
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 6) {
+                    Image(systemName: "photo.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Slider(value: $model.thumbnailSize, in: 130...420)
+                        .frame(width: 110)
+                    Image(systemName: "photo.fill")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                }
+                .help("Thumbnail size")
+            }
+        }
+
+        ToolbarItemGroup(placement: .automatic) {
+            Picker("Sort", selection: $model.sortOrder) {
+                ForEach(SortOrder.allCases) { s in
+                    Text(s.label).tag(s)
+                }
+            }
+            .frame(width: 130)
+
+            Menu {
+                Button("Select All Visible") { model.selectAllVisible() }
+                Button("Select UI / Chat Screenshots") { model.selectUIChat() }
+                Button("Clear Selection") { model.clearSelection() }
+            } label: {
+                Label("Select", systemImage: "checkmark.circle")
+            }
+
+            Button {
+                model.undoLastAction()
+            } label: {
+                Label("Undo", systemImage: "arrow.uturn.backward")
+            }
+            .disabled(!model.canUndo)
+            .help(model.undoTitle)
+
+            Button {
+                model.reload(forceRescan: true)
+            } label: {
+                Label("Rescan", systemImage: "arrow.clockwise")
+            }
+            .help("Rescan all images offline (⇧⌘R)")
+        }
+    }
+
+    // MARK: - Main Content
+
+    @ViewBuilder
+    private var mainArea: some View {
+        if model.folders.isEmpty {
+            emptyState
+        } else {
+            let visible = model.filteredItems
+            if visible.isEmpty {
+                ContentUnavailableView(
+                    "No Matching Images",
+                    systemImage: "photo.on.rectangle.angled",
+                    description: Text(model.searchQuery.isEmpty
+                        ? "Try a different filter or add another folder."
+                        : "No filenames or OCR text matched “\(model.searchQuery)”.")
+                )
+            } else {
+                switch model.viewMode {
+                case .grid:
+                    gridView(visible)
+                case .loupe:
+                    if let active = model.activeItem {
+                        LoupeTriageView(item: active)
+                    }
+                }
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "viewfinder.circle")
+                .font(.system(size: 56, weight: .light))
+                .foregroundStyle(.secondary)
+            Text("Pick a screenshot folder to start triaging")
+                .font(.title2.weight(.semibold))
+            Text("Loupe scans images 100% locally with Apple Vision OCR to flag receipts, statements, throwaway UI/chat screenshots, and PII before you keep or trash them.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
+            HStack(spacing: 12) {
+                Button("Add Folder…") { model.pickFolders() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                Button("Use Desktop") {
+                    model.addFolders([FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")])
+                }
+                .controlSize(.large)
+            }
+        }
+        .padding(40)
+    }
+
+    private func gridView(_ visible: [ImageItem]) -> some View {
+        VStack(spacing: 0) {
+            if !model.selection.isEmpty {
+                batchActionBar
+                Divider()
+            }
+
+            ScrollView {
+                let columns = [GridItem(.adaptive(minimum: model.thumbnailSize, maximum: model.thumbnailSize + 80), spacing: 16)]
+                LazyVGrid(columns: columns, spacing: 18) {
+                    ForEach(visible) { item in
+                        ThumbnailCellView(
+                            item: item,
+                            size: model.thumbnailSize,
+                            isSelected: model.selection.contains(item.url)
+                        )
+                        .onTapGesture(count: 2) {
+                            model.openInLoupe(item)
+                        }
+                        .onTapGesture {
+                            handleTileClick(item, in: visible)
+                        }
+                        .contextMenu {
+                            Button("Inspect in Loupe") { model.openInLoupe(item) }
+                            Button("Scrub PII…") {
+                                model.activeURL = item.url
+                                model.openScrubSheet()
+                            }
+                            Divider()
+                            ForEach(FilingDestination.allCases) { dest in
+                                Button("File to \(dest.rawValue)") {
+                                    model.selection = [item.url]
+                                    model.fileActiveOrSelected(into: dest)
+                                }
+                            }
+                            Divider()
+                            Button("Reveal in Finder") {
+                                model.activeURL = item.url
+                                model.revealInFinder()
+                            }
+                            Button("Move to Trash", role: .destructive) {
+                                model.selection = [item.url]
+                                model.trashActiveOrSelected()
+                            }
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .searchable(text: $model.searchQuery, prompt: "Search filename or OCR text")
+        }
+    }
+
+    private var batchActionBar: some View {
+        HStack(spacing: 10) {
+            Text("\(model.selection.count) selected")
+                .font(.callout.weight(.semibold))
+            Spacer()
+            ForEach(FilingDestination.allCases) { dest in
+                Button {
+                    model.fileActiveOrSelected(into: dest)
+                } label: {
+                    Label(dest.rawValue, systemImage: dest.systemImage)
+                }
+            }
+            if model.selection.count == 1 {
+                Button {
+                    model.openScrubSheet()
+                } label: {
+                    Label("Scrub PII", systemImage: "shield.lefthalf.filled")
+                }
+            }
+            Button(role: .destructive) {
+                model.trashActiveOrSelected()
+            } label: {
+                Label("Trash", systemImage: "trash")
+            }
+            Button("Clear") { model.clearSelection() }
+                .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    private func handleTileClick(_ item: ImageItem, in visible: [ImageItem]) {
+        let flags = NSEvent.modifierFlags
+        if flags.contains(.command) {
+            if model.selection.contains(item.url) {
+                model.selection.remove(item.url)
+            } else {
+                model.selection.insert(item.url)
+            }
+            model.activeURL = item.url
+        } else if flags.contains(.shift),
+                  let anchor = model.activeURL,
+                  let aIdx = visible.firstIndex(where: { $0.url == anchor }),
+                  let bIdx = visible.firstIndex(where: { $0.url == item.url }) {
+            let range = min(aIdx, bIdx)...max(aIdx, bIdx)
+            model.selection.formUnion(visible[range].map(\.url))
+            model.activeURL = item.url
+        } else {
+            model.selection = [item.url]
+            model.activeURL = item.url
+        }
+    }
+
+    private func handleFolderDrop(_ providers: [NSItemProvider]) -> Bool {
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty else { return false }
+        for provider in fileProviders {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { data, _ in
+                guard let urlData = data as? Data,
+                      let url = URL(dataRepresentation: urlData, relativeTo: nil) else { return }
+                Task { @MainActor in
+                    model.addFolders([url])
+                }
+            }
+        }
+        return true
+    }
+}
+
+// MARK: - Loupe Triage View
+
+struct LoupeTriageView: View {
+    @EnvironmentObject private var model: AppModel
+    let item: ImageItem
+
+    @State private var fullImage: CGImage?
+    @State private var actualSize = false
+    @State private var showOCR = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HSplitView {
+            VStack(spacing: 0) {
+                canvas
+                Divider()
+                triageBar
+            }
+            .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+
+            inspector
+                .frame(minWidth: 250, idealWidth: 280, maxWidth: 340)
+        }
+        .focusable()
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .onAppear { isFocused = true }
+        .onKeyPress { press in
+            switch press.key {
+            case .leftArrow:
+                model.step(by: -1)
+                return .handled
+            case .rightArrow:
+                model.step(by: 1)
+                return .handled
+            case .delete:
+                model.trashActiveOrSelected()
+                return .handled
+            case .space:
+                model.toggleViewMode()
+                return .handled
+            case "r":
+                model.fileActiveOrSelected(into: .receipts)
+                return .handled
+            case "t":
+                model.fileActiveOrSelected(into: .statements)
+                return .handled
+            case "k":
+                model.fileActiveOrSelected(into: .keep)
+                return .handled
+            case "s":
+                model.openScrubSheet()
+                return .handled
+            case "o":
+                model.revealInFinder()
+                return .handled
+            default:
+                return .ignored
+            }
+        }
+        .task(id: item.url) {
+            actualSize = false
+            isFocused = true
+            let url = item.url
+            fullImage = await Task.detached(priority: .userInitiated) {
+                try? PIIScrubber.loadCleanImage(url: url)
+            }.value
+        }
+    }
+
+    private var canvas: some View {
+        ZStack {
+            Color(nsColor: .underPageBackgroundColor)
+
+            if let cg = fullImage {
+                if actualSize {
+                    ScrollView([.horizontal, .vertical]) {
+                        Image(decorative: cg, scale: 1.0)
+                            .padding(20)
+                    }
+                } else {
+                    Image(decorative: cg, scale: 1.0)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .padding(20)
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onTapGesture(count: 2) { actualSize.toggle() }
+    }
+
+    private var triageBar: some View {
+        HStack(spacing: 10) {
+            Button { model.step(by: -1) } label: {
+                Image(systemName: "chevron.left")
+            }
+            .keyboardShortcut(.leftArrow, modifiers: [])
+            .help("Previous (←)")
+
+            Button { model.step(by: 1) } label: {
+                Image(systemName: "chevron.right")
+            }
+            .keyboardShortcut(.rightArrow, modifiers: [])
+            .help("Next (→)")
+
+            Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }
+                .controlSize(.small)
+
+            Spacer()
+
+            ForEach(FilingDestination.allCases) { dest in
+                Button {
+                    model.fileActiveOrSelected(into: dest)
+                } label: {
+                    Label("\(dest.rawValue) (\(dest.shortcutHint))", systemImage: dest.systemImage)
+                }
+            }
+
+            Button {
+                model.openScrubSheet()
+            } label: {
+                Label("Scrub (S)", systemImage: "shield.lefthalf.filled")
+            }
+
+            Button(role: .destructive) {
+                model.trashActiveOrSelected()
+            } label: {
+                Label("Trash (⌫)", systemImage: "trash")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    private var inspector: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(item.fileName)
+                    .font(.headline)
+                    .textSelection(.enabled)
+
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                    GridRow {
+                        Text("Size").foregroundStyle(.secondary)
+                        Text(Formatting.fileSize(item.fileSize))
+                    }
+                    if let scan = item.scan {
+                        GridRow {
+                            Text("Dimensions").foregroundStyle(.secondary)
+                            Text("\(scan.pixelWidth) × \(scan.pixelHeight)")
+                        }
+                        GridRow {
+                            Text("Bucket").foregroundStyle(.secondary)
+                            Label(scan.bucket.label, systemImage: scan.bucket.systemImage)
+                        }
+                    }
+                    GridRow {
+                        Text("Modified").foregroundStyle(.secondary)
+                        Text(Formatting.date(item.modifiedAt))
+                    }
+                }
+                .font(.caption)
+
+                Divider()
+
+                if let scan = item.scan {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Detected PII")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        if scan.hasPII {
+                            Text(scan.piiSummary)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text("Counts only — raw values are hidden here. Open Scrub PII (S) to review and redact.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Label("No PII detected offline", systemImage: "checkmark.circle")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        }
+                    }
+
+                    Divider()
+
+                    DisclosureGroup("OCR Text Preview", isExpanded: $showOCR) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(scan.ocrText.isEmpty ? "(No readable text)" : scan.ocrText)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if !scan.ocrText.isEmpty {
+                                Button("Copy OCR Text") { model.copyOCRText(item) }
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.caption.weight(.semibold))
+                } else {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Scanning with Vision OCR…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    model.revealInFinder()
+                } label: {
+                    Label("Reveal in Finder", systemImage: "arrow.up.right.square")
+                }
+                .controlSize(.small)
+
+                Text("Keys: ←/→ move · R Receipts · T Statements · K Keep · S Scrub PII · O Finder · ⌫ Trash · Space Grid · ⌘Z Undo")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 8)
+            }
+            .padding(16)
+        }
+    }
+}

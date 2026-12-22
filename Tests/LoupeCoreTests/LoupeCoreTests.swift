@@ -1,0 +1,152 @@
+import AppKit
+import CoreGraphics
+import ImageIO
+import LoupeCore
+import UniformTypeIdentifiers
+import XCTest
+
+final class LoupeCoreTests: XCTestCase {
+    func testClassifierSeparatesReceiptsStatementsAndUIChat() {
+        let receipt = """
+        COFFEE SHOP
+        Order #12345
+        Subtotal $10.00
+        Sales Tax $0.82
+        Total $10.82
+        Thank you for your purchase
+        """
+        XCTAssertEqual(ImageClassifier.classify(ocrText: receipt, fileName: "IMG_1022.jpg"), .receipt)
+
+        let statement = """
+        Monthly Statement
+        Account Summary
+        Billing Period: Nov 1 - Nov 30
+        Previous Balance $100.00
+        Closing Balance $245.10
+        Payment Due Dec 15
+        """
+        XCTAssertEqual(ImageClassifier.classify(ocrText: statement, fileName: "scan.png"), .statement)
+
+        let uiChat = """
+        Terminal
+        Error: npm install failed
+        localhost:5173
+        Copy code
+        git commit -m fix
+        """
+        XCTAssertEqual(ImageClassifier.classify(ocrText: uiChat, fileName: "Screenshot 2026-12-22.png"), .uiChat)
+
+        XCTAssertEqual(ImageClassifier.classify(ocrText: "hi", fileName: "cat.png"), .image)
+    }
+
+    func testPIIDetectionInTextMatchesCustomAndBuiltinPatterns() {
+        let sample = """
+        RECEIPT #98765
+        Date: 2026-12-22
+        Customer: Jane Doe
+        Email: jane.doe@example.com
+        Phone: (555) 123-4567
+        SSN: 123-45-6789
+        Card: 4111 2222 3333 4444
+        Address: 123 Main Street, Austin
+        Total: $42.50
+        """
+        let counts = PIIScrubber.detectPIIInText(sample, options: ScrubOptions())
+        XCTAssertEqual(counts["HASH_ID"], 1)
+        XCTAssertEqual(counts["EMAIL"], 1)
+        XCTAssertEqual(counts["PHONE"], 1)
+        XCTAssertEqual(counts["SSN"], 1)
+        XCTAssertGreaterThanOrEqual(counts["PERSON"] ?? 0, 1)
+        XCTAssertEqual(counts["STREET_ADDRESS"], 1)
+        XCTAssertNil(counts["DATE"])
+
+        let withDates = PIIScrubber.detectPIIInText(sample, options: ScrubOptions(includeDates: true))
+        XCTAssertEqual(withDates["DATE"], 1)
+    }
+
+    func testFileOrganizerMovesWithUniqueNamesAndUndoes() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loupe-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let src = tmp.appendingPathComponent("receipt.png")
+        try Data("hello".utf8).write(to: src)
+
+        let existingReceipts = tmp.appendingPathComponent("Receipts", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingReceipts, withIntermediateDirectories: true)
+        try Data("existing".utf8).write(to: existingReceipts.appendingPathComponent("receipt.png"))
+
+        let organizer = FileOrganizer()
+        let record = try organizer.file(src, into: .receipts, archiveRoot: tmp)
+        XCTAssertEqual(record.movedURL.lastPathComponent, "receipt-2.png")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: src.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: record.movedURL.path))
+
+        let undone = try organizer.undoLast()
+        XCTAssertNotNil(undone)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: src.path))
+    }
+
+    func testPIIScrubberEndToEndAndStripsGPSMetadata() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loupe-scrub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let inputURL = tmp.appendingPathComponent("synthetic_receipt.jpg")
+        let outputURL = tmp.appendingPathComponent("synthetic_receipt.scrubbed.png")
+        try writeSyntheticReceiptJPEG(to: inputURL)
+
+        let outcome = try PIIScrubber.scrubPreview(url: inputURL, options: ScrubOptions())
+        XCTAssertGreaterThan(outcome.redactedTotal, 0)
+        XCTAssertEqual(outcome.remainingTotal, 0, "Expected 0 remaining PII regions, got \(outcome.remainingCounts)")
+
+        try PIIScrubber.saveCleanPNG(outcome.redactedImage, to: outputURL)
+        let src = try XCTUnwrap(CGImageSourceCreateWithURL(outputURL as CFURL, nil))
+        let props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any]) ?? [:]
+        XCTAssertNil(props["{GPS}"], "Expected GPS metadata to be stripped")
+    }
+
+    private func writeSyntheticReceiptJPEG(to url: URL) throws {
+        let w = 1000, h = 560
+        let img = NSImage(size: NSSize(width: w, height: h))
+        img.lockFocus()
+        NSColor.white.setFill()
+        NSRect(x: 0, y: 0, width: w, height: h).fill()
+
+        let font = NSFont.systemFont(ofSize: 30, weight: .regular)
+        let boldFont = NSFont.systemFont(ofSize: 34, weight: .bold)
+        let lines: [(String, NSFont)] = [
+            ("RECEIPT #98765", boldFont),
+            ("Date: 2026-12-22", font),
+            ("Customer: Jane Doe", font),
+            ("Email: jane.doe@example.com", font),
+            ("Phone: (555) 123-4567", font),
+            ("SSN: 123-45-6789", font),
+            ("Card: 4111 2222 3333 4444", font),
+            ("Total: $42.50", boldFont),
+        ]
+        var y: CGFloat = CGFloat(h) - 70
+        for (text, f) in lines {
+            (text as NSString).draw(at: NSPoint(x: 50, y: y), withAttributes: [.font: f, .foregroundColor: NSColor.black])
+            y -= 58
+        }
+        img.unlockFocus()
+
+        let tiff = try XCTUnwrap(img.tiffRepresentation)
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: tiff))
+        let cg = try XCTUnwrap(rep.cgImage)
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        let meta: [CFString: Any] = [
+            kCGImagePropertyGPSDictionary: [
+                kCGImagePropertyGPSLatitude: 30.2672,
+                kCGImagePropertyGPSLongitude: 97.7431,
+                kCGImagePropertyGPSLatitudeRef: "N",
+                kCGImagePropertyGPSLongitudeRef: "W",
+            ],
+        ]
+        CGImageDestinationAddImage(dest, cg, meta as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+    }
+}

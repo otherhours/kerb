@@ -1,0 +1,395 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import NaturalLanguage
+import UniformTypeIdentifiers
+import Vision
+
+public enum PIIScrubberError: LocalizedError {
+    case cannotOpenImage(URL)
+    case cannotDecodeImage(URL)
+    case contextCreationFailed
+    case finalizeFailed(URL)
+
+    public var errorDescription: String? {
+        switch self {
+        case .cannotOpenImage(let url): return "Cannot open image: \(url.lastPathComponent)"
+        case .cannotDecodeImage(let url): return "Cannot decode image: \(url.lastPathComponent)"
+        case .contextCreationFailed: return "Failed to create graphics context."
+        case .finalizeFailed(let url): return "Failed to write PNG: \(url.lastPathComponent)"
+        }
+    }
+}
+
+private struct RegexRule {
+    let entity: String
+    let regex: NSRegularExpression
+    let captureGroup: Int
+    let validate: ((String) -> Bool)?
+
+    init(
+        _ entity: String,
+        _ pattern: String,
+        options: NSRegularExpression.Options = [],
+        captureGroup: Int = 0,
+        validate: ((String) -> Bool)? = nil
+    ) {
+        self.entity = entity
+        self.regex = try! NSRegularExpression(pattern: pattern, options: options)
+        self.captureGroup = captureGroup
+        self.validate = validate
+    }
+}
+
+/// Offline image OCR, PII detection, redaction, and metadata stripping using Apple frameworks only.
+public enum PIIScrubber {
+    private static let isoDateRegex = try! NSRegularExpression(pattern: #"^\d{4}-\d{2}-\d{2}$"#)
+
+    private static func isValidIPv4(_ s: String) -> Bool {
+        let parts = s.split(separator: ".")
+        guard parts.count == 4 else { return false }
+        return parts.allSatisfy { part in
+            guard let n = Int(part) else { return false }
+            return n >= 0 && n <= 255
+        }
+    }
+
+    private static func isISODate(_ s: String) -> Bool {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        return isoDateRegex.firstMatch(in: trimmed, range: range) != nil
+    }
+
+    private static func buildRegexRules(options: ScrubOptions) -> [RegexRule] {
+        var rules: [RegexRule] = [
+            RegexRule("EMAIL", #"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#),
+            RegexRule("SSN", #"\b\d{3}-\d{2}-\d{4}\b"#),
+            RegexRule("PHONE", #"(?<!\d)(?:\+?1[-.\s]?)?(?:\(\d{3}\)[-.\s]?|\d{3}[-.\s])\d{3}[-.\s]\d{4}(?!\d)"#),
+            RegexRule("LONG_NUMBER", #"\b(?:\d[ -]*?){8,19}\b"#) { match in
+                options.includeDates || !isISODate(match)
+            },
+            RegexRule("HASH_ID", #"#\d{3,}"#),
+            RegexRule("IP_ADDRESS", #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#, validate: isValidIPv4),
+            RegexRule(
+                "PERSON",
+                #"(?i:customer|name|cardholder|bill\s+to|ship\s+to|recipient|patient|account\s+holder|attn|from|to)\s*:\s*([A-Z][a-zA-Z.'-]+(?:\s+[A-Z][a-zA-Z.'-]+){0,3})"#,
+                captureGroup: 1
+            ),
+            RegexRule(
+                "STREET_ADDRESS",
+                #"\b\d{1,5}\s+(?:[A-Z0-9][A-Za-z0-9.'-]*\s+){1,4}(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Way|Pl|Place|Pkwy|Parkway|Cir|Circle|Ter|Terrace)\.?\b"#,
+                options: [.caseInsensitive]
+            ),
+        ]
+        if options.redactURLs {
+            rules.append(RegexRule("URL", #"\bhttps?://[^\s<>\"{}|\\^`\[\]]+"#))
+        }
+        if options.includeDates {
+            rules.append(RegexRule("DATE", #"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b"#))
+        }
+        return rules
+    }
+
+    /// Loads an image with EXIF orientation baked in, alpha flattened on white, and all metadata dropped.
+    public static func loadCleanImage(url: URL) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            throw PIIScrubberError.cannotOpenImage(url)
+        }
+
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let pw = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let ph = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        let maxDim = max(pw, ph)
+
+        let rawImage: CGImage?
+        if maxDim > 0 {
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxDim,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            rawImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary)
+        } else {
+            rawImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+
+        guard let img = rawImage else {
+            throw PIIScrubberError.cannotDecodeImage(url)
+        }
+
+        let w = img.width
+        let h = img.height
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            throw PIIScrubberError.contextCreationFailed
+        }
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        guard let clean = ctx.makeImage() else {
+            throw PIIScrubberError.contextCreationFailed
+        }
+        return clean
+    }
+
+    public static func detectPII(
+        in image: CGImage,
+        options: ScrubOptions = ScrubOptions()
+    ) throws -> (detections: [PIIDetection], lines: [String]) {
+        let w = CGFloat(image.width)
+        let h = CGFloat(image.height)
+        let rules = buildRegexRules(options: options)
+
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+
+        let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+        try handler.perform([request])
+
+        guard let observations = request.results else {
+            return ([], [])
+        }
+
+        var detections: [PIIDetection] = []
+        var lines: [String] = []
+        let tagger = NLTagger(tagSchemes: [.nameType])
+
+        for obs in observations {
+            guard let candidate = obs.topCandidates(1).first else { continue }
+            let line = candidate.string
+            lines.append(line)
+
+            func addBox(entity: String, range: Range<String.Index>) {
+                let rect: CGRect
+                if let subObs = try? candidate.boundingBox(for: range) {
+                    rect = boundingRect(for: subObs, width: w, height: h)
+                } else {
+                    rect = pixelRect(fromNormalized: obs.boundingBox, width: w, height: h)
+                }
+                detections.append(PIIDetection(entity: entity, rect: rect))
+            }
+
+            let fullNSRange = NSRange(line.startIndex..<line.endIndex, in: line)
+            for rule in rules {
+                for match in rule.regex.matches(in: line, range: fullNSRange) {
+                    let targetNSRange = match.range(at: rule.captureGroup)
+                    guard targetNSRange.location != NSNotFound,
+                          let range = Range(targetNSRange, in: line) else { continue }
+                    let snippet = String(line[range])
+                    if let validate = rule.validate, !validate(snippet) {
+                        continue
+                    }
+                    addBox(entity: rule.entity, range: range)
+                }
+            }
+
+            tagger.string = line
+            tagger.setLanguage(.english, range: line.startIndex..<line.endIndex)
+            let nlOptions: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .joinNames]
+            tagger.enumerateTags(
+                in: line.startIndex..<line.endIndex,
+                unit: .word,
+                scheme: .nameType,
+                options: nlOptions
+            ) { tag, tokenRange in
+                guard let tag = tag else { return true }
+                switch tag {
+                case .personalName:
+                    var extended = tokenRange
+                    var cursor = tokenRange.upperBound
+                    var added = 0
+                    while cursor < line.endIndex && added < 2 {
+                        let rest = line[cursor...]
+                        let wsCount = rest.prefix(while: { $0 == " " || $0 == "\t" }).count
+                        guard wsCount > 0 else { break }
+                        let wordStart = line.index(cursor, offsetBy: wsCount)
+                        guard wordStart < line.endIndex, line[wordStart].isUppercase else { break }
+                        let wordEnd = line[wordStart...].firstIndex(
+                            where: { !$0.isLetter && $0 != "'" && $0 != "-" && $0 != "." }
+                        ) ?? line.endIndex
+                        guard !line[wordStart..<wordEnd].isEmpty else { break }
+                        extended = extended.lowerBound..<wordEnd
+                        cursor = wordEnd
+                        added += 1
+                    }
+                    addBox(entity: "PERSON", range: extended)
+                case .placeName where !options.keepPlaces:
+                    addBox(entity: "PLACE", range: tokenRange)
+                case .organizationName where options.redactOrgs:
+                    addBox(entity: "ORG", range: tokenRange)
+                default:
+                    break
+                }
+                return true
+            }
+        }
+
+        return (detections, lines)
+    }
+
+    public static func detectPIIInText(
+        _ text: String,
+        options: ScrubOptions = ScrubOptions()
+    ) -> [String: Int] {
+        let rules = buildRegexRules(options: options)
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        var counts: [String: Int] = [:]
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            let fullNSRange = NSRange(line.startIndex..<line.endIndex, in: line)
+            for rule in rules {
+                for match in rule.regex.matches(in: line, range: fullNSRange) {
+                    let targetNSRange = match.range(at: rule.captureGroup)
+                    guard targetNSRange.location != NSNotFound,
+                          let range = Range(targetNSRange, in: line) else { continue }
+                    let snippet = String(line[range])
+                    if let validate = rule.validate, !validate(snippet) {
+                        continue
+                    }
+                    counts[rule.entity, default: 0] += 1
+                }
+            }
+
+            tagger.string = line
+            tagger.setLanguage(.english, range: line.startIndex..<line.endIndex)
+            let nlOptions: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .joinNames]
+            tagger.enumerateTags(
+                in: line.startIndex..<line.endIndex,
+                unit: .word,
+                scheme: .nameType,
+                options: nlOptions
+            ) { tag, _ in
+                guard let tag = tag else { return true }
+                switch tag {
+                case .personalName: counts["PERSON", default: 0] += 1
+                case .placeName where !options.keepPlaces: counts["PLACE", default: 0] += 1
+                case .organizationName where options.redactOrgs: counts["ORG", default: 0] += 1
+                default: break
+                }
+                return true
+            }
+        }
+
+        return counts
+    }
+
+    public static func redact(
+        image: CGImage,
+        detections: [PIIDetection],
+        options: ScrubOptions = ScrubOptions()
+    ) throws -> CGImage {
+        let w = image.width
+        let h = image.height
+        let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            throw PIIScrubberError.contextCreationFailed
+        }
+
+        ctx.draw(image, in: bounds)
+        ctx.setFillColor(red: options.fillRed, green: options.fillGreen, blue: options.fillBlue, alpha: 1.0)
+        for d in detections {
+            let padded = d.rect.insetBy(dx: -options.padding, dy: -options.padding).intersection(bounds)
+            if !padded.isNull && !padded.isEmpty {
+                ctx.fill(padded)
+            }
+        }
+
+        guard let out = ctx.makeImage() else {
+            throw PIIScrubberError.contextCreationFailed
+        }
+        return out
+    }
+
+    public static func scrubPreview(url: URL, options: ScrubOptions = ScrubOptions()) throws -> ScrubOutcome {
+        let clean = try loadCleanImage(url: url)
+        let (found, _) = try detectPII(in: clean, options: options)
+        let redacted = try redact(image: clean, detections: found, options: options)
+        let (remaining, _) = try detectPII(in: redacted, options: options)
+        return ScrubOutcome(
+            originalImage: clean,
+            redactedImage: redacted,
+            redactedCounts: countEntities(found),
+            remainingCounts: countEntities(remaining)
+        )
+    }
+
+    public static func saveCleanPNG(_ image: CGImage, to url: URL) throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        guard let dest = CGImageDestinationCreateWithURL(
+            url as CFURL,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw PIIScrubberError.finalizeFailed(url)
+        }
+        CGImageDestinationAddImage(dest, image, [:] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            throw PIIScrubberError.finalizeFailed(url)
+        }
+    }
+
+    public static func scanImage(url: URL, options: ScrubOptions = ScrubOptions()) throws -> ScanResult {
+        let clean = try loadCleanImage(url: url)
+        let (detections, lines) = try detectPII(in: clean, options: options)
+        let text = lines.joined(separator: "\n")
+        let bucket = ImageClassifier.classify(ocrText: text, fileName: url.lastPathComponent)
+        return ScanResult(
+            bucket: bucket,
+            piiCounts: countEntities(detections),
+            ocrText: text,
+            pixelWidth: clean.width,
+            pixelHeight: clean.height
+        )
+    }
+
+    public static func countEntities(_ detections: [PIIDetection]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for d in detections {
+            counts[d.entity, default: 0] += 1
+        }
+        return counts
+    }
+
+    private static func pixelRect(fromNormalized box: CGRect, width: CGFloat, height: CGFloat) -> CGRect {
+        CGRect(
+            x: box.origin.x * width,
+            y: box.origin.y * height,
+            width: box.size.width * width,
+            height: box.size.height * height
+        )
+    }
+
+    private static func boundingRect(for observation: VNRectangleObservation, width: CGFloat, height: CGFloat) -> CGRect {
+        let xs = [observation.topLeft.x, observation.topRight.x, observation.bottomLeft.x, observation.bottomRight.x]
+        let ys = [observation.topLeft.y, observation.topRight.y, observation.bottomLeft.y, observation.bottomRight.y]
+        let minX = (xs.min() ?? 0) * width
+        let maxX = (xs.max() ?? 0) * width
+        let minY = (ys.min() ?? 0) * height
+        let maxY = (ys.max() ?? 0) * height
+        return CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
+    }
+}

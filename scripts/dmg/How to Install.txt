@@ -1,0 +1,15 @@
+Loupe — How to Install (ad-hoc signed build)
+=============================================
+
+Because this DMG is ad-hoc signed rather than notarized by Apple, macOS
+Gatekeeper will block the first launch until you clear the quarantine flag.
+
+Option 1: Terminal
+  1. Drag Loupe.app into /Applications
+  2. Run:
+       xattr -cr /Applications/Loupe.app && open /Applications/Loupe.app
+
+Option 2: System Settings
+  1. Drag Loupe.app into /Applications
+  2. Try to open Loupe once, then go to:
+       System Settings -> Privacy & Security -> Open Anyway

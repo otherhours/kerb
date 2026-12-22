@@ -1,0 +1,199 @@
+import Foundation
+import CoreGraphics
+
+public enum ImageBucket: String, Codable, CaseIterable, Identifiable, Sendable {
+    case receipt
+    case statement
+    case uiChat
+    case document
+    case image
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .receipt: return "Receipt"
+        case .statement: return "Statement"
+        case .uiChat: return "UI / Chat"
+        case .document: return "Document"
+        case .image: return "Image"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .receipt: return "receipt"
+        case .statement: return "doc.text.magnifyingglass"
+        case .uiChat: return "macwindow"
+        case .document: return "doc.plaintext"
+        case .image: return "photo"
+        }
+    }
+}
+
+public enum FilingDestination: String, CaseIterable, Identifiable, Sendable {
+    case receipts = "Receipts"
+    case statements = "Statements"
+    case keep = "Keep"
+
+    public var id: String { rawValue }
+
+    public var shortcutHint: String {
+        switch self {
+        case .receipts: return "R"
+        case .statements: return "T"
+        case .keep: return "K"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .receipts: return "receipt"
+        case .statements: return "building.columns"
+        case .keep: return "bookmark.fill"
+        }
+    }
+}
+
+public struct ScrubOptions: Equatable, Sendable {
+    public var includeDates: Bool
+    public var redactOrgs: Bool
+    public var redactURLs: Bool
+    public var keepPlaces: Bool
+    public var padding: CGFloat
+    public var fillRed: CGFloat
+    public var fillGreen: CGFloat
+    public var fillBlue: CGFloat
+
+    public init(
+        includeDates: Bool = false,
+        redactOrgs: Bool = false,
+        redactURLs: Bool = false,
+        keepPlaces: Bool = false,
+        padding: CGFloat = 4,
+        fillRed: CGFloat = 0,
+        fillGreen: CGFloat = 0,
+        fillBlue: CGFloat = 0
+    ) {
+        self.includeDates = includeDates
+        self.redactOrgs = redactOrgs
+        self.redactURLs = redactURLs
+        self.keepPlaces = keepPlaces
+        self.padding = padding
+        self.fillRed = fillRed
+        self.fillGreen = fillGreen
+        self.fillBlue = fillBlue
+    }
+}
+
+public struct PIIDetection: Sendable {
+    public let entity: String
+    public let rect: CGRect // Pixel coords, bottom-left origin matching CGContext
+
+    public init(entity: String, rect: CGRect) {
+        self.entity = entity
+        self.rect = rect
+    }
+}
+
+public struct ScanResult: Codable, Equatable, Sendable {
+    public var bucket: ImageBucket
+    public var piiCounts: [String: Int]
+    public var ocrText: String
+    public var pixelWidth: Int
+    public var pixelHeight: Int
+    public var scannedAt: Date
+
+    public init(
+        bucket: ImageBucket,
+        piiCounts: [String: Int],
+        ocrText: String,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        scannedAt: Date = Date()
+    ) {
+        self.bucket = bucket
+        self.piiCounts = piiCounts
+        self.ocrText = ocrText
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.scannedAt = scannedAt
+    }
+
+    public var totalPIICount: Int {
+        piiCounts.values.reduce(0, +)
+    }
+
+    public var hasPII: Bool {
+        totalPIICount > 0
+    }
+
+    public var piiSummary: String {
+        guard !piiCounts.isEmpty else { return "None" }
+        return piiCounts.keys.sorted().map { "\($0): \(piiCounts[$0]!)" }.joined(separator: ", ")
+    }
+}
+
+public struct ImageItem: Identifiable, Hashable, Sendable {
+    public let id: URL
+    public let url: URL
+    public let sourceRoot: URL
+    public let fileSize: Int64
+    public let modifiedAt: Date
+    public let createdAt: Date
+    public var scan: ScanResult?
+
+    public init(
+        url: URL,
+        sourceRoot: URL,
+        fileSize: Int64,
+        modifiedAt: Date,
+        createdAt: Date,
+        scan: ScanResult? = nil
+    ) {
+        self.id = url
+        self.url = url
+        self.sourceRoot = sourceRoot
+        self.fileSize = fileSize
+        self.modifiedAt = modifiedAt
+        self.createdAt = createdAt
+        self.scan = scan
+    }
+
+    public var fileName: String { url.lastPathComponent }
+    public var stem: String { url.deletingPathExtension().lastPathComponent }
+    public var isScrubbedOutput: Bool { stem.hasSuffix(".scrubbed") }
+
+    public static func == (lhs: ImageItem, rhs: ImageItem) -> Bool {
+        lhs.url == rhs.url && lhs.fileSize == rhs.fileSize && lhs.modifiedAt == rhs.modifiedAt && lhs.scan == rhs.scan
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(url)
+    }
+}
+
+public struct ScrubOutcome: Sendable {
+    public let originalImage: CGImage
+    public let redactedImage: CGImage
+    public let redactedCounts: [String: Int]
+    public let remainingCounts: [String: Int]
+
+    public var redactedTotal: Int { redactedCounts.values.reduce(0, +) }
+    public var remainingTotal: Int { remainingCounts.values.reduce(0, +) }
+
+    public static func formatCounts(_ counts: [String: Int]) -> String {
+        guard !counts.isEmpty else { return "None" }
+        return counts.keys.sorted().map { "\($0): \(counts[$0]!)" }.joined(separator: ", ")
+    }
+}
+
+public enum SupportedImages {
+    public static let extensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "heic", "tif", "tiff", "bmp", "gif",
+    ]
+
+    public static func isSupported(url: URL) -> Bool {
+        extensions.contains(url.pathExtension.lowercased())
+    }
+}
