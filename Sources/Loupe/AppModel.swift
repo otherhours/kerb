@@ -69,7 +69,8 @@ final class AppModel: ObservableObject {
     @Published var customArchiveRoot: URL?
     @Published var includeSubfolders = false
     @Published var hideScrubbed = false
-    @Published var thumbnailSize: Double = 220
+    @Published var thumbnailSize: Double = 320
+    @Published var showPreviewPane = false
 
     @Published var items: [ImageItem] = []
     @Published var viewMode: ViewMode = .grid

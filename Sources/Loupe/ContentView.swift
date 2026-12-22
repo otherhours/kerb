@@ -185,17 +185,25 @@ struct ContentView: View {
                     Image(systemName: "photo.fill")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Slider(value: $model.thumbnailSize, in: 130...420)
-                        .frame(width: 110)
+                    Slider(value: $model.thumbnailSize, in: 160...960)
+                        .frame(width: 140)
                     Image(systemName: "photo.fill")
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }
-                .help("Thumbnail size")
+                .help("Thumbnail size (drag right for 1-up or 2-up readable previews)")
             }
         }
 
         ToolbarItemGroup(placement: .automatic) {
+            if model.viewMode == .grid {
+                Toggle(isOn: $model.showPreviewPane) {
+                    Label("Preview", systemImage: "sidebar.right")
+                }
+                .toggleStyle(.button)
+                .help("Show large preview pane next to grid")
+            }
+
             Picker("Sort", selection: $model.sortOrder) {
                 ForEach(SortOrder.allCases) { s in
                     Text(s.label).tag(s)
@@ -283,55 +291,76 @@ struct ContentView: View {
     }
 
     private func gridView(_ visible: [ImageItem]) -> some View {
-        VStack(spacing: 0) {
-            if !model.selection.isEmpty {
-                batchActionBar
-                Divider()
-            }
+        HSplitView {
+            VStack(spacing: 0) {
+                if !model.selection.isEmpty {
+                    batchActionBar
+                    Divider()
+                }
 
-            ScrollView {
-                let columns = [GridItem(.adaptive(minimum: model.thumbnailSize, maximum: model.thumbnailSize + 80), spacing: 16)]
-                LazyVGrid(columns: columns, spacing: 18) {
-                    ForEach(visible) { item in
-                        ThumbnailCellView(
-                            item: item,
-                            size: model.thumbnailSize,
-                            isSelected: model.selection.contains(item.url)
-                        )
-                        .onTapGesture(count: 2) {
-                            model.openInLoupe(item)
+                ScrollView {
+                    if model.thumbnailSize >= 760 {
+                        LazyVStack(spacing: 24) {
+                            gridTiles(visible, effectiveSize: model.thumbnailSize, singleColumn: true)
                         }
-                        .onTapGesture {
-                            handleTileClick(item, in: visible)
+                        .padding(20)
+                    } else {
+                        let columns = [GridItem(.adaptive(minimum: model.thumbnailSize, maximum: model.thumbnailSize + 140), spacing: 18)]
+                        LazyVGrid(columns: columns, spacing: 20) {
+                            gridTiles(visible, effectiveSize: model.thumbnailSize, singleColumn: false)
                         }
-                        .contextMenu {
-                            Button("Inspect in Loupe") { model.openInLoupe(item) }
-                            Button("Scrub PII…") {
-                                model.activeURL = item.url
-                                model.openScrubSheet()
-                            }
-                            Divider()
-                            ForEach(FilingDestination.allCases) { dest in
-                                Button("File to \(dest.rawValue)") {
-                                    model.selection = [item.url]
-                                    model.fileActiveOrSelected(into: dest)
-                                }
-                            }
-                            Divider()
-                            Button("Reveal in Finder") {
-                                model.activeURL = item.url
-                                model.revealInFinder()
-                            }
-                            Button("Move to Trash", role: .destructive) {
-                                model.selection = [item.url]
-                                model.trashActiveOrSelected()
-                            }
-                        }
+                        .padding(20)
                     }
                 }
-                .padding(20)
+                .searchable(text: $model.searchQuery, prompt: "Search filename or OCR text")
             }
-            .searchable(text: $model.searchQuery, prompt: "Search filename or OCR text")
+            .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
+
+            if model.showPreviewPane, let previewItem = model.activeOrFirstSelected {
+                InlinePreviewPane(item: previewItem)
+                    .frame(minWidth: 420, idealWidth: 620, maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func gridTiles(_ visible: [ImageItem], effectiveSize: Double, singleColumn: Bool) -> some View {
+        ForEach(visible) { item in
+            ThumbnailCellView(
+                item: item,
+                size: effectiveSize,
+                isSelected: model.selection.contains(item.url),
+                singleColumn: singleColumn
+            )
+            .onTapGesture(count: 2) {
+                model.openInLoupe(item)
+            }
+            .onTapGesture {
+                handleTileClick(item, in: visible)
+            }
+            .contextMenu {
+                Button("Inspect in Loupe") { model.openInLoupe(item) }
+                Button("Scrub PII…") {
+                    model.activeURL = item.url
+                    model.openScrubSheet()
+                }
+                Divider()
+                ForEach(FilingDestination.allCases) { dest in
+                    Button("File to \(dest.rawValue)") {
+                        model.selection = [item.url]
+                        model.fileActiveOrSelected(into: dest)
+                    }
+                }
+                Divider()
+                Button("Reveal in Finder") {
+                    model.activeURL = item.url
+                    model.revealInFinder()
+                }
+                Button("Move to Trash", role: .destructive) {
+                    model.selection = [item.url]
+                    model.trashActiveOrSelected()
+                }
+            }
         }
     }
 
@@ -402,6 +431,117 @@ struct ContentView: View {
             }
         }
         return true
+    }
+}
+
+// MARK: - Inline Quick Preview Pane
+
+struct InlinePreviewPane: View {
+    @EnvironmentObject private var model: AppModel
+    let item: ImageItem
+
+    @State private var fullImage: CGImage?
+    @State private var actualSize = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.fileName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HStack(spacing: 6) {
+                        Text(Formatting.fileSize(item.fileSize))
+                        if let scan = item.scan {
+                            Text("·")
+                            Text("\(scan.pixelWidth)×\(scan.pixelHeight)")
+                            Text("·")
+                            Text(scan.bucket.label)
+                            if scan.hasPII {
+                                Text("·")
+                                Text("PII \(scan.totalPIICount)")
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }
+                    .controlSize(.small)
+                Button("Loupe") { model.openInLoupe(item) }
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.bar)
+
+            Divider()
+
+            ZStack {
+                Color(nsColor: .underPageBackgroundColor)
+                if let cg = fullImage {
+                    if actualSize {
+                        ScrollView([.horizontal, .vertical]) {
+                            Image(decorative: cg, scale: 1.0)
+                                .padding(12)
+                        }
+                    } else {
+                        Image(decorative: cg, scale: 1.0)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .padding(12)
+                    }
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onTapGesture(count: 2) { actualSize.toggle() }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                ForEach(FilingDestination.allCases) { dest in
+                    Button {
+                        model.selection = [item.url]
+                        model.fileActiveOrSelected(into: dest)
+                    } label: {
+                        Label(dest.rawValue, systemImage: dest.systemImage)
+                    }
+                    .controlSize(.small)
+                }
+                Button {
+                    model.activeURL = item.url
+                    model.openScrubSheet()
+                } label: {
+                    Label("Scrub", systemImage: "shield.lefthalf.filled")
+                }
+                .controlSize(.small)
+                Spacer()
+                Button(role: .destructive) {
+                    model.selection = [item.url]
+                    model.trashActiveOrSelected()
+                } label: {
+                    Label("Trash", systemImage: "trash")
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.bar)
+        }
+        .task(id: item.url) {
+            actualSize = false
+            let url = item.url
+            fullImage = await Task.detached(priority: .userInitiated) {
+                try? PIIScrubber.loadCleanImage(url: url)
+            }.value
+        }
     }
 }
 
