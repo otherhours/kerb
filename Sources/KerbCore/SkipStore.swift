@@ -11,7 +11,7 @@ public final class SkipStore {
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             self.fileURL = appSupport
-                .appendingPathComponent("Loupe", isDirectory: true)
+                .appendingPathComponent("Kerb", isDirectory: true)
                 .appendingPathComponent("skipped.json")
         }
         load()

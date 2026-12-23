@@ -1,11 +1,11 @@
 import SwiftUI
 
 @main
-struct LoupeApp: App {
+struct KerbApp: App {
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup("Loupe") {
+        WindowGroup("Kerb") {
             ContentView()
                 .environmentObject(model)
                 .frame(minWidth: 960, minHeight: 640)

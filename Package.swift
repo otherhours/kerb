@@ -2,28 +2,28 @@
 import PackageDescription
 
 let package = Package(
-  name: "Loupe",
+  name: "Kerb",
   platforms: [
     .macOS(.v14),
   ],
   products: [
-    .executable(name: "Loupe", targets: ["Loupe"]),
-    .library(name: "LoupeCore", targets: ["LoupeCore"]),
+    .executable(name: "Kerb", targets: ["Kerb"]),
+    .library(name: "KerbCore", targets: ["KerbCore"]),
   ],
   targets: [
     .target(
-      name: "LoupeCore",
-      path: "Sources/LoupeCore"
+      name: "KerbCore",
+      path: "Sources/KerbCore"
     ),
     .executableTarget(
-      name: "Loupe",
-      dependencies: ["LoupeCore"],
-      path: "Sources/Loupe"
+      name: "Kerb",
+      dependencies: ["KerbCore"],
+      path: "Sources/Kerb"
     ),
     .testTarget(
-      name: "LoupeCoreTests",
-      dependencies: ["LoupeCore"],
-      path: "Tests/LoupeCoreTests"
+      name: "KerbCoreTests",
+      dependencies: ["KerbCore"],
+      path: "Tests/KerbCoreTests"
     ),
   ]
 )

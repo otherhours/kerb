@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import LoupeCore
+import KerbCore
 import SwiftUI
 
 enum ViewMode: String, CaseIterable, Identifiable {
@@ -110,9 +110,9 @@ final class AppModel: ObservableObject {
     private var scanTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
-    private let foldersKey = "loupe.savedFolders"
-    private let archiveKey = "loupe.archiveRoot"
-    private let customDestKey = "loupe.customDestinations"
+    private let foldersKey = "kerb.savedFolders"
+    private let archiveKey = "kerb.archiveRoot"
+    private let customDestKey = "kerb.customDestinations"
 
     init() {
         restorePreferences()

@@ -1,11 +1,11 @@
 import AppKit
 import CoreGraphics
 import ImageIO
-import LoupeCore
+import KerbCore
 import UniformTypeIdentifiers
 import XCTest
 
-final class LoupeCoreTests: XCTestCase {
+final class KerbCoreTests: XCTestCase {
     func testClassifierSeparatesReceiptsStatementsAndUIChat() {
         let receipt = """
         COFFEE SHOP
@@ -77,7 +77,7 @@ final class LoupeCoreTests: XCTestCase {
 
     func testFileOrganizerMovesWithUniqueNamesAndUndoes() throws {
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("loupe-tests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("kerb-tests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
@@ -101,7 +101,7 @@ final class LoupeCoreTests: XCTestCase {
 
     func testSkipStorePersistsAcrossInstancesAndSupportsUndo() throws {
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("loupe-skip-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("kerb-skip-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
@@ -133,7 +133,7 @@ final class LoupeCoreTests: XCTestCase {
 
     func testFileOrganizerSupportsCustomFolderDestination() throws {
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("loupe-custom-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("kerb-custom-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
@@ -184,7 +184,7 @@ final class LoupeCoreTests: XCTestCase {
 
     func testFileOrganizerRenameAndUndo() throws {
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("loupe-rename-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("kerb-rename-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
@@ -203,7 +203,7 @@ final class LoupeCoreTests: XCTestCase {
 
     func testPIIScrubberEndToEndAndStripsGPSMetadata() throws {
         let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("loupe-scrub-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("kerb-scrub-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 

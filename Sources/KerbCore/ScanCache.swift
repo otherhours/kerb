@@ -18,7 +18,7 @@ public actor ScanCache {
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             self.fileURL = appSupport
-                .appendingPathComponent("Loupe", isDirectory: true)
+                .appendingPathComponent("Kerb", isDirectory: true)
                 .appendingPathComponent("scan-cache.json")
         }
         if let data = try? Data(contentsOf: self.fileURL),

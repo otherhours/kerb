@@ -67,9 +67,9 @@ jobs:
         env:
           VERSION: ${{ steps.bump.outputs.version }}
         run: |
-          DMG="dist/loupe-${VERSION}.dmg"
+          DMG="dist/kerb-${VERSION}.dmg"
           SHA256="$(shasum -a 256 "$DMG" | awk '{print $1}')"
-          printf '%s  %s\n' "$SHA256" "loupe-${VERSION}.dmg" > "${DMG}.sha256"
+          printf '%s  %s\n' "$SHA256" "kerb-${VERSION}.dmg" > "${DMG}.sha256"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
 
       - name: Push commit and tag
@@ -103,28 +103,28 @@ jobs:
           SHA-256: ${SHA256}
           \`\`\`
 
-          After downloading \`loupe-${VERSION}.dmg\` and \`loupe-${VERSION}.dmg.sha256\`, run:
+          After downloading \`kerb-${VERSION}.dmg\` and \`kerb-${VERSION}.dmg.sha256\`, run:
 
           \`\`\`bash
-          shasum -a 256 -c loupe-${VERSION}.dmg.sha256
+          shasum -a 256 -c kerb-${VERSION}.dmg.sha256
           \`\`\`
 
           ## Install (ad-hoc signed)
 
           \`\`\`bash
-          DMG="loupe-${VERSION}.dmg"
+          DMG="kerb-${VERSION}.dmg"
           hdiutil attach "\$DMG" -nobrowse -quiet
-          cp -R "/Volumes/Loupe/Loupe.app" /Applications/
-          xattr -cr /Applications/Loupe.app
-          open /Applications/Loupe.app
-          hdiutil detach "/Volumes/Loupe" -quiet
+          cp -R "/Volumes/Kerb/Kerb.app" /Applications/
+          xattr -cr /Applications/Kerb.app
+          open /Applications/Kerb.app
+          hdiutil detach "/Volumes/Kerb" -quiet
           \`\`\`
 
-          Or drag **Loupe** to Applications, then run: \`xattr -cr /Applications/Loupe.app && open /Applications/Loupe.app\`
+          Or drag **Kerb** to Applications, then run: \`xattr -cr /Applications/Kerb.app && open /Applications/Kerb.app\`
           EOF
 
           gh release create "v${VERSION}" \
-            "dist/loupe-${VERSION}.dmg" \
-            "dist/loupe-${VERSION}.dmg.sha256" \
-            --title "Loupe v${VERSION}" \
+            "dist/kerb-${VERSION}.dmg" \
+            "dist/kerb-${VERSION}.dmg.sha256" \
+            --title "Kerb v${VERSION}" \
             --notes-file release-notes.md

@@ -2,13 +2,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="Loupe"
+APP_NAME="Kerb"
 VERSION="${VERSION:-$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/Resources/Info.plist")}"
 DIST_DIR="$ROOT/dist"
 APP_PATH="$DIST_DIR/$APP_NAME.app"
 INSTALL_TXT_SRC="$ROOT/scripts/dmg/How to Install.txt"
 STAGING_DIR="$DIST_DIR/dmg-staging"
-DMG_PATH="$DIST_DIR/loupe-${VERSION}.dmg"
+DMG_PATH="$DIST_DIR/kerb-${VERSION}.dmg"
 
 if [[ ! -d "$APP_PATH" ]]; then
   echo "error: missing app bundle at $APP_PATH (run ./scripts/build.sh first)" >&2
@@ -22,7 +22,7 @@ cp "$INSTALL_TXT_SRC" "$STAGING_DIR/How to Install.txt"
 
 if command -v create-dmg >/dev/null 2>&1; then
   create-dmg \
-    --volname "Loupe" \
+    --volname "Kerb" \
     --window-pos 200 120 \
     --window-size 640 420 \
     --icon-size 100 \
@@ -35,7 +35,7 @@ if command -v create-dmg >/dev/null 2>&1; then
     "$STAGING_DIR"
 else
   ln -s /Applications "$STAGING_DIR/Applications"
-  hdiutil create -volname "Loupe" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"
+  hdiutil create -volname "Kerb" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"
 fi
 
 rm -rf "$STAGING_DIR"

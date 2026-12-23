@@ -1,6 +1,6 @@
 import AppKit
 import CoreGraphics
-import LoupeCore
+import KerbCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -311,7 +311,7 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
             Text("Pick a screenshot folder to start your queue")
                 .font(.title2.weight(.semibold))
-            Text("Loupe auto-selects one full-size image at a time, runs offline Vision OCR to flag receipts, statements, and PII, and lets you file, scrub, trash, or permanently skip each one.")
+            Text("Kerb auto-selects one full-size image at a time, runs offline Vision OCR to flag receipts, statements, and PII, and lets you file, scrub, trash, or permanently skip each one.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
