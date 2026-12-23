@@ -7,6 +7,8 @@ public final class ThumbnailCache: @unchecked Sendable {
     public static let shared = ThumbnailCache()
 
     private let cache = NSCache<NSString, CGImage>()
+    private let lock = NSLock()
+    private var keysByPath: [String: Set<NSString>] = [:]
 
     public init(countLimit: Int = 600) {
         cache.countLimit = countLimit
@@ -35,14 +37,26 @@ public final class ThumbnailCache: @unchecked Sendable {
             return nil
         }
         cache.setObject(cg, forKey: key)
+        lock.lock()
+        keysByPath[url.path, default: []].insert(key)
+        lock.unlock()
         return cg
     }
 
     public func invalidate(for url: URL) {
-        cache.removeAllObjects()
+        lock.lock()
+        let keys = keysByPath.removeValue(forKey: url.path)
+        lock.unlock()
+        guard let keys else { return }
+        for key in keys {
+            cache.removeObject(forKey: key)
+        }
     }
 
     public func clear() {
+        lock.lock()
+        keysByPath.removeAll()
+        lock.unlock()
         cache.removeAllObjects()
     }
 

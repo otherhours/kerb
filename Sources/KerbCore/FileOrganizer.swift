@@ -19,6 +19,28 @@ public struct UndoRecord: Sendable {
     }
 }
 
+public struct EnumerationProgress: Sendable {
+    public let checkedEntries: Int
+    public let foundImages: Int
+    public let skippedDirectories: Int
+    public let batch: [ImageItem]
+    public let isFinal: Bool
+
+    public init(
+        checkedEntries: Int,
+        foundImages: Int,
+        skippedDirectories: Int,
+        batch: [ImageItem],
+        isFinal: Bool = false
+    ) {
+        self.checkedEntries = checkedEntries
+        self.foundImages = foundImages
+        self.skippedDirectories = skippedDirectories
+        self.batch = batch
+        self.isFinal = isFinal
+    }
+}
+
 /// Safe file operations (recoverable Trash, collision-free moves, custom folders, and Undo restoration).
 public final class FileOrganizer {
     private let fm: FileManager
@@ -34,6 +56,10 @@ public final class FileOrganizer {
 
     public var nextUndoDescription: String? {
         undoStack.last?.actionDescription
+    }
+
+    public var nextUndoRecord: UndoRecord? {
+        undoStack.last
     }
 
     public func recordSkip(_ url: URL) {
@@ -167,28 +193,146 @@ public final class FileOrganizer {
         }
     }
 
+    public static let defaultExcludedDirectoryNames: Set<String> = [
+        "node_modules", "target", "dist", "build", "deriveddata",
+        "pods", "vendor", ".venv", "venv", "__pycache__", "coverage",
+        ".pnpm-store", "bower_components", "carthage", ".next", ".nuxt",
+        ".turbo", ".cache", ".gradle", ".cargo", ".build", ".swiftpm",
+    ]
+
     public static func enumerateImages(
         in roots: [URL],
         includeSubfolders: Bool,
-        hideScrubbed: Bool
+        hideScrubbed: Bool,
+        pruneDevDirectories: Bool = true,
+        excludedDirectoryNames: Set<String> = defaultExcludedDirectoryNames
     ) -> [ImageItem] {
+        var results: [ImageItem] = []
+        enumerateImagesCore(
+            in: roots,
+            includeSubfolders: includeSubfolders,
+            hideScrubbed: hideScrubbed,
+            pruneDevDirectories: pruneDevDirectories,
+            excludedDirectoryNames: excludedDirectoryNames,
+            isCancelled: { false },
+            onEntry: { _, _, _, item in
+                if let item {
+                    results.append(item)
+                }
+            }
+        )
+        return results
+    }
+
+    /// Streams discovered images in batches on a background task so large folder trees never block the UI.
+    public static func enumerateImagesStream(
+        in roots: [URL],
+        includeSubfolders: Bool,
+        hideScrubbed: Bool,
+        pruneDevDirectories: Bool = true,
+        excludedDirectoryNames: Set<String> = defaultExcludedDirectoryNames,
+        batchSize: Int = 100,
+        batchInterval: Duration = .milliseconds(150),
+        progressTickInterval: Int = 500
+    ) -> AsyncStream<EnumerationProgress> {
+        AsyncStream { continuation in
+            let worker = Task.detached(priority: .utility) {
+                let clock = ContinuousClock()
+                var lastYield = clock.now
+                var lastReportedChecked = 0
+                var lastChecked = 0
+                var lastFound = 0
+                var lastSkipped = 0
+                var batch: [ImageItem] = []
+                batch.reserveCapacity(batchSize)
+
+                enumerateImagesCore(
+                    in: roots,
+                    includeSubfolders: includeSubfolders,
+                    hideScrubbed: hideScrubbed,
+                    pruneDevDirectories: pruneDevDirectories,
+                    excludedDirectoryNames: excludedDirectoryNames,
+                    isCancelled: { Task.isCancelled },
+                    onEntry: { checked, found, skipped, item in
+                        lastChecked = checked
+                        lastFound = found
+                        lastSkipped = skipped
+                        if let item {
+                            batch.append(item)
+                        }
+
+                        let now = clock.now
+                        let elapsed = now - lastYield
+                        let shouldFlushBatch = batch.count >= batchSize || (!batch.isEmpty && elapsed >= batchInterval)
+                        let shouldTickCounts = checked - lastReportedChecked >= progressTickInterval && elapsed >= batchInterval
+                        if shouldFlushBatch || shouldTickCounts {
+                            continuation.yield(
+                                EnumerationProgress(
+                                    checkedEntries: checked,
+                                    foundImages: found,
+                                    skippedDirectories: skipped,
+                                    batch: batch,
+                                    isFinal: false
+                                )
+                            )
+                            batch.removeAll(keepingCapacity: true)
+                            lastYield = now
+                            lastReportedChecked = checked
+                        }
+                    }
+                )
+
+                if !Task.isCancelled {
+                    continuation.yield(
+                        EnumerationProgress(
+                            checkedEntries: lastChecked,
+                            foundImages: lastFound,
+                            skippedDirectories: lastSkipped,
+                            batch: batch,
+                            isFinal: true
+                        )
+                    )
+                }
+                continuation.finish()
+            }
+
+            continuation.onTermination = { _ in
+                worker.cancel()
+            }
+        }
+    }
+
+    private static func enumerateImagesCore(
+        in roots: [URL],
+        includeSubfolders: Bool,
+        hideScrubbed: Bool,
+        pruneDevDirectories: Bool,
+        excludedDirectoryNames: Set<String>,
+        isCancelled: () -> Bool,
+        onEntry: (_ checkedEntries: Int, _ foundImages: Int, _ skippedDirectories: Int, _ item: ImageItem?) -> Void
+    ) {
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [
             .isRegularFileKey,
+            .isDirectoryKey,
             .fileSizeKey,
             .contentModificationDateKey,
             .creationDateKey,
         ]
         var seen: Set<URL> = []
-        var items: [ImageItem] = []
+        var checkedEntries = 0
+        var foundImages = 0
+        var skippedDirectories = 0
 
         for root in roots {
+            if isCancelled() { return }
+            let standardizedRoot = root.standardizedFileURL
             let options: FileManager.DirectoryEnumerationOptions = includeSubfolders
                 ? [.skipsHiddenFiles, .skipsPackageDescendants]
                 : [.skipsHiddenFiles, .skipsSubdirectoryDescendants, .skipsPackageDescendants]
 
             guard let enumerator = fm.enumerator(
-                at: root,
+                at: standardizedRoot,
                 includingPropertiesForKeys: Array(keys),
                 options: options
             ) else {
@@ -196,32 +340,53 @@ public final class FileOrganizer {
             }
 
             for case let url as URL in enumerator {
-                let standardized = url.standardizedFileURL
-                guard SupportedImages.isSupported(url: standardized) else { continue }
-                guard !seen.contains(standardized) else { continue }
-                let stem = standardized.deletingPathExtension().lastPathComponent
-                if hideScrubbed && stem.hasSuffix(".scrubbed") { continue }
+                if isCancelled() { return }
+                checkedEntries += 1
 
-                guard let vals = try? standardized.resourceValues(forKeys: keys),
+                // Read resourceValues directly from the enumerator URL to reuse prefetched metadata.
+                if includeSubfolders && pruneDevDirectories {
+                    let name = url.lastPathComponent.lowercased()
+                    if excludedDirectoryNames.contains(name),
+                       let dirVals = try? url.resourceValues(forKeys: [.isDirectoryKey]),
+                       dirVals.isDirectory == true {
+                        enumerator.skipDescendants()
+                        skippedDirectories += 1
+                        onEntry(checkedEntries, foundImages, skippedDirectories, nil)
+                        continue
+                    }
+                }
+
+                // Skip non-image extensions before standardizing paths or reading resource values.
+                guard SupportedImages.isSupported(url: url) else {
+                    if checkedEntries % 250 == 0 {
+                        onEntry(checkedEntries, foundImages, skippedDirectories, nil)
+                    }
+                    continue
+                }
+
+                guard let vals = try? url.resourceValues(forKeys: keys),
                       vals.isRegularFile == true else {
                     continue
                 }
 
+                let standardized = url.standardizedFileURL
+                guard !seen.contains(standardized) else { continue }
+                let stem = standardized.deletingPathExtension().lastPathComponent
+                if hideScrubbed && stem.hasSuffix(".scrubbed") { continue }
+
                 seen.insert(standardized)
+                foundImages += 1
                 let modified = vals.contentModificationDate ?? .distantPast
                 let created = vals.creationDate ?? modified
-                items.append(
-                    ImageItem(
-                        url: standardized,
-                        sourceRoot: root.standardizedFileURL,
-                        fileSize: Int64(vals.fileSize ?? 0),
-                        modifiedAt: modified,
-                        createdAt: created
-                    )
+                let item = ImageItem(
+                    url: standardized,
+                    sourceRoot: standardizedRoot,
+                    fileSize: Int64(vals.fileSize ?? 0),
+                    modifiedAt: modified,
+                    createdAt: created
                 )
+                onEntry(checkedEntries, foundImages, skippedDirectories, item)
             }
         }
-
-        return items
     }
 }

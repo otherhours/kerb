@@ -30,6 +30,7 @@ struct ContentView: View {
             }
             .animation(.easeInOut(duration: 0.18), value: model.toastMessage)
         }
+        .searchable(text: $model.searchQuery, prompt: "Search filename or OCR text")
         .toolbar { toolbarContent }
         .sheet(item: $model.scrubSheetItem) { item in
             ScrubSheetView(item: item)
@@ -147,6 +148,15 @@ struct ContentView: View {
                     .font(.caption)
                     .onChange(of: model.includeSubfolders) { _, _ in model.reload() }
 
+                Toggle("Skip dev/build folders", isOn: $model.pruneDevDirectories)
+                    .font(.caption)
+                    .padding(.leading, 14)
+                    .disabled(!model.includeSubfolders)
+                    .help("Skip node_modules, target, dist, build, DerivedData, Pods, vendor, venv, and similar folders.")
+                    .onChange(of: model.pruneDevDirectories) { _, _ in
+                        if model.includeSubfolders { model.reload() }
+                    }
+
                 Toggle("Hide .scrubbed files", isOn: $model.hideScrubbed)
                     .font(.caption)
                     .onChange(of: model.hideScrubbed) { _, _ in model.reload() }
@@ -160,19 +170,100 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                 }
 
-                if model.isScanning {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ProgressView(value: Double(model.scannedCount), total: Double(max(1, model.scanTotal)))
-                        Text("Scanning offline \(model.scannedCount)/\(model.scanTotal)…")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.top, 4)
-                }
+                sidebarScanStatus
             }
         }
         .listStyle(.sidebar)
         .navigationSplitViewColumnWidth(min: 220, ideal: 245, max: 300)
+    }
+
+    // MARK: - Sidebar Scan Status
+
+    @ViewBuilder
+    private var sidebarScanStatus: some View {
+        if model.isDiscovering {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Scanning folders…")
+                        .font(.caption2.weight(.semibold))
+                    Spacer()
+                    Button("Stop") { model.stopDiscovery() }
+                        .controlSize(.mini)
+                }
+                Text(discoverySummaryText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            .padding(.top, 4)
+        } else if model.isScanning {
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: Double(model.scannedCount), total: Double(max(1, model.scanTotal)))
+                HStack {
+                    Text("Indexing OCR \(model.scannedCount)/\(model.scanTotal)…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Spacer()
+                    Button("Pause") { model.pauseBackgroundScan() }
+                        .controlSize(.mini)
+                }
+            }
+            .padding(.top, 4)
+        } else if model.isScanPaused && model.unscannedCount > 0 {
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: Double(model.scannedCount), total: Double(max(1, model.scanTotal)))
+                HStack {
+                    Text("OCR paused (\(model.scannedCount)/\(model.scanTotal))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Spacer()
+                    Button("Resume") { model.resumeBackgroundScan() }
+                        .controlSize(.mini)
+                }
+            }
+            .padding(.top, 4)
+        } else if model.isLazyOCRMode && model.unscannedCount > 0 {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("OCR on demand (\(model.scannedCount)/\(model.scanTotal) indexed)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                if model.isDemandScanning {
+                    Text("Scanning visible items…")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                Button("Scan All Remaining (\(model.unscannedCount))") {
+                    model.startFullBackgroundScan()
+                }
+                .controlSize(.mini)
+            }
+            .padding(.top, 4)
+        } else if model.isDemandScanning {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Scanning visible items…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private var discoverySummaryText: String {
+        var parts = [
+            "\(model.discoveredCheckedEntries.formatted()) files checked",
+            "\(model.discoveredFoundImages.formatted()) images found",
+        ]
+        if model.discoveredSkippedDirs > 0 {
+            parts.append("\(model.discoveredSkippedDirs.formatted()) dev dirs skipped")
+        }
+        return parts.joined(separator: " · ")
     }
 
     // MARK: - Toolbar
@@ -255,19 +346,126 @@ struct ContentView: View {
             emptyState
         } else {
             let visible = model.filteredItems
-            if visible.isEmpty {
-                queueClearState
-            } else {
-                switch model.viewMode {
-                case .queue:
-                    if let active = model.activeItem {
-                        ActionQueueView(item: active, remainingCount: visible.count)
+            VStack(spacing: 0) {
+                largeFolderBanner
+
+                if visible.isEmpty {
+                    if model.isDiscovering {
+                        discoveringState
+                    } else if !model.debouncedSearchQuery.isEmpty {
+                        noSearchResultsState
+                    } else {
+                        queueClearState
                     }
-                case .grid:
-                    gridView(visible)
+                } else {
+                    switch model.viewMode {
+                    case .queue:
+                        if let active = model.activeItem {
+                            ActionQueueView(item: active, remainingCount: visible.count)
+                        }
+                    case .grid:
+                        gridView(visible)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var largeFolderBanner: some View {
+        if !model.debouncedSearchQuery.isEmpty && model.isLazyOCRMode && model.unscannedCount > 0 {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                Text("Matching filenames + \(model.scannedCount.formatted()) indexed images (\(model.unscannedCount.formatted()) not yet OCR'd).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Scan All") {
+                    model.startFullBackgroundScan()
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(.bar)
+            Divider()
+        } else if model.isLazyOCRMode && !model.dismissedLargeFolderBanner && model.unscannedCount > 0 && !model.isScanning {
+            HStack(spacing: 10) {
+                Image(systemName: "bolt.shield")
+                    .foregroundStyle(.secondary)
+                Text("Large folder (\(model.scanTotal.formatted()) images) — OCR runs on demand as you view items so browsing stays fast.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Scan All") {
+                    model.startFullBackgroundScan()
+                }
+                .controlSize(.small)
+                Button {
+                    model.dismissedLargeFolderBanner = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(.bar)
+            Divider()
+        }
+    }
+
+    private var discoveringState: some View {
+        VStack(spacing: 14) {
+            ProgressView()
+                .controlSize(.large)
+            Text("Scanning folders…")
+                .font(.title3.weight(.semibold))
+            Text(discoverySummaryText)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Button("Stop Scanning") {
+                model.stopDiscovery()
+            }
+            .controlSize(.regular)
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var noSearchResultsState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 46, weight: .light))
+                .foregroundStyle(.secondary)
+            Text("No matching images")
+                .font(.title2.weight(.semibold))
+            Text(model.isLazyOCRMode && model.unscannedCount > 0
+                ? "No matches among filenames or \(model.scannedCount.formatted()) indexed images. \(model.unscannedCount.formatted()) images haven't been OCR'd yet."
+                : "Try a different filename or OCR keyword.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 440)
+            HStack(spacing: 10) {
+                Button("Clear Search") {
+                    model.clearSearch()
+                }
+                if model.isLazyOCRMode && model.unscannedCount > 0 {
+                    Button("Scan All Remaining") {
+                        model.startFullBackgroundScan()
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
             }
         }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var queueClearState: some View {
@@ -351,7 +549,6 @@ struct ContentView: View {
                         .padding(20)
                     }
                 }
-                .searchable(text: $model.searchQuery, prompt: "Search filename or OCR text")
             }
             .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
 
@@ -369,7 +566,15 @@ struct ContentView: View {
                 item: item,
                 size: effectiveSize,
                 isSelected: model.selection.contains(item.url),
-                singleColumn: singleColumn
+                singleColumn: singleColumn,
+                onRequestOCR: {
+                    if !model.isScanPaused {
+                        model.requestOnDemandOCR(for: [item.url], urgent: false)
+                    }
+                },
+                onCancelOCR: {
+                    model.cancelDemandOCR(for: item.url)
+                }
             )
             .onTapGesture(count: 2) {
                 model.openInQueue(item)
@@ -578,6 +783,7 @@ struct ActionQueueView: View {
             actualSize = false
             draftStem = model.suggestedStem(for: item)
             if !showAddAction && !isRenameFocused { isFocused = true }
+            model.requestOnDemandOCR(for: model.queuePrefetchURLs(around: item.url), urgent: true)
             let url = item.url
             fullImage = await Task.detached(priority: .userInitiated) {
                 try? PIIScrubber.loadCleanImage(url: url)
@@ -876,11 +1082,24 @@ struct ActionQueueView: View {
                     }
                     .font(.caption.weight(.semibold))
                 } else {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Scanning with Vision OCR…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    if model.isOCRInFlight(item.url) {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Scanning with Vision OCR…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Text("Not yet scanned")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Scan Now") {
+                                model.requestOnDemandOCR(for: [item.url], urgent: true)
+                            }
+                            .controlSize(.small)
+                        }
                     }
                 }
 
@@ -1025,6 +1244,7 @@ struct InlinePreviewPane: View {
         }
         .task(id: item.url) {
             actualSize = false
+            model.requestOnDemandOCR(for: [item.url], urgent: true)
             let url = item.url
             fullImage = await Task.detached(priority: .userInitiated) {
                 try? PIIScrubber.loadCleanImage(url: url)

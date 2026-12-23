@@ -221,6 +221,130 @@ final class KerbCoreTests: XCTestCase {
         XCTAssertNil(props["{GPS}"], "Expected GPS metadata to be stripped")
     }
 
+    func testEnumerateImagesPrunesDevDirectoriesAndStreamsBatches() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kerb-enum-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let keepDirs = ["screenshots", "repo/assets"]
+        let noisyDirs = ["repo/node_modules/pkg", "repo/target/debug", "repo/dist", "repo/DerivedData/Build"]
+        for dir in keepDirs + noisyDirs {
+            let url = tmp.appendingPathComponent(dir, isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data("img".utf8).write(to: url.appendingPathComponent("sample.png"))
+        }
+        // Regular non-image files should be counted as checked without causing errors.
+        try Data("code".utf8).write(to: tmp.appendingPathComponent("repo/index.ts"))
+
+        let pruned = FileOrganizer.enumerateImages(in: [tmp], includeSubfolders: true, hideScrubbed: false, pruneDevDirectories: true)
+        XCTAssertEqual(pruned.count, 2, "Expected only non-dev images when pruning is enabled")
+
+        let unpruned = FileOrganizer.enumerateImages(in: [tmp], includeSubfolders: true, hideScrubbed: false, pruneDevDirectories: false)
+        XCTAssertEqual(unpruned.count, 6, "Expected all images when pruning is disabled")
+
+        var streamed: [ImageItem] = []
+        var finalSkippedDirs = 0
+        var sawFinal = false
+        for await progress in FileOrganizer.enumerateImagesStream(
+            in: [tmp],
+            includeSubfolders: true,
+            hideScrubbed: false,
+            pruneDevDirectories: true,
+            batchSize: 1,
+            batchInterval: .milliseconds(10)
+        ) {
+            streamed.append(contentsOf: progress.batch)
+            finalSkippedDirs = progress.skippedDirectories
+            if progress.isFinal {
+                sawFinal = true
+            }
+        }
+        XCTAssertTrue(sawFinal)
+        XCTAssertEqual(streamed.count, 2)
+        XCTAssertEqual(finalSkippedDirs, 4)
+    }
+
+    func testScanCacheLazyLoadBatchLookupAndPeriodicFlush() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kerb-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let cacheURL = tmp.appendingPathComponent("scan-cache.json")
+        let modified = Date(timeIntervalSince1970: 1_766_000_000)
+        let itemA = ImageItem(url: tmp.appendingPathComponent("a.png"), sourceRoot: tmp, fileSize: 100, modifiedAt: modified, createdAt: modified)
+        let itemB = ImageItem(url: tmp.appendingPathComponent("b.png"), sourceRoot: tmp, fileSize: 200, modifiedAt: modified, createdAt: modified)
+        let scanA = ScanResult(bucket: .receipt, piiCounts: ["EMAIL": 1], ocrText: "Total $10.00", pixelWidth: 800, pixelHeight: 600)
+
+        let cache = ScanCache(fileURL: cacheURL)
+        await cache.store(url: itemA.url, fileSize: itemA.fileSize, modifiedAt: itemA.modifiedAt, result: scanA)
+        await cache.flushIfNeeded(threshold: 5)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path), "Should not flush below threshold")
+
+        await cache.flushIfNeeded(threshold: 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path), "Should flush once threshold is met")
+
+        let reloaded = ScanCache(fileURL: cacheURL)
+        let hits = await reloaded.batchLookup(items: [itemA, itemB])
+        XCTAssertEqual(hits.count, 1)
+        XCTAssertEqual(hits[itemA.url]?.bucket, .receipt)
+        XCTAssertNil(hits[itemB.url])
+    }
+
+    func testThumbnailCacheInvalidatesOnlyTargetURL() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kerb-thumb-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let urlA = tmp.appendingPathComponent("a.png")
+        let urlB = tmp.appendingPathComponent("b.png")
+        try writeSolidPNG(width: 128, height: 128, to: urlA)
+        try writeSolidPNG(width: 128, height: 128, to: urlB)
+
+        let cache = ThumbnailCache(countLimit: 20)
+        XCTAssertNotNil(cache.thumbnail(for: urlA, maxPixelSize: 512))
+        XCTAssertNotNil(cache.thumbnail(for: urlB, maxPixelSize: 512))
+
+        cache.invalidate(for: urlA)
+        XCTAssertNil(cache.cachedThumbnail(for: urlA, maxPixelSize: 512))
+        XCTAssertNotNil(cache.cachedThumbnail(for: urlB, maxPixelSize: 512))
+    }
+
+    func testScanImageFastPathsTinyIcons() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kerb-tiny-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let iconURL = tmp.appendingPathComponent("favicon.png")
+        try writeSolidPNG(width: 32, height: 32, to: iconURL)
+
+        let result = try PIIScrubber.scanImage(url: iconURL)
+        XCTAssertEqual(result.bucket, .image)
+        XCTAssertTrue(result.ocrText.isEmpty)
+        XCTAssertEqual(result.pixelWidth, 32)
+        XCTAssertEqual(result.pixelHeight, 32)
+    }
+
+    private func writeSolidPNG(width: Int, height: Int, to url: URL) throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let cg = try XCTUnwrap(ctx.makeImage())
+        try PIIScrubber.saveCleanPNG(cg, to: url)
+    }
+
     private func writeSyntheticReceiptJPEG(to url: URL) throws {
         let w = 1000, h = 560
         let img = NSImage(size: NSSize(width: w, height: h))

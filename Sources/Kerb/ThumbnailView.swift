@@ -7,6 +7,8 @@ struct ThumbnailCellView: View {
     let size: Double
     let isSelected: Bool
     var singleColumn: Bool = false
+    var onRequestOCR: (() -> Void)?
+    var onCancelOCR: (() -> Void)?
 
     @State private var image: CGImage?
 
@@ -74,7 +76,18 @@ struct ThumbnailCellView: View {
             let loaded = await Task.detached(priority: .userInitiated) {
                 ThumbnailCache.shared.thumbnail(for: url, maxPixelSize: maxPx)
             }.value
+            guard !Task.isCancelled else { return }
             self.image = loaded
+        }
+        .task(id: item.url) {
+            guard item.scan == nil, let onRequestOCR else { return }
+            // Short dwell avoids triggering Vision OCR for tiles flashed past during fast scrolling.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            onRequestOCR()
+        }
+        .onDisappear {
+            onCancelOCR?()
         }
     }
 
