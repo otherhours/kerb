@@ -42,23 +42,34 @@ final class LoupeCoreTests: XCTestCase {
     func testPIIDetectionInTextMatchesCustomAndBuiltinPatterns() {
         let sample = """
         RECEIPT #98765
+        Confirmation Number: 948372615
+        Confirmation Code: I88PQQXM9M
         Date: 2026-12-22
         Customer: Jane Doe
+        Account Number: 00030848068
         Email: jane.doe@example.com
         Phone: (555) 123-4567
         SSN: 123-45-6789
-        Card: 4111 2222 3333 4444
+        Card: 4111 1111 1111 1111
         Address: 123 Main Street, Austin
         Total: $42.50
         """
         let counts = PIIScrubber.detectPIIInText(sample, options: ScrubOptions())
-        XCTAssertEqual(counts["HASH_ID"], 1)
+        // Confirmation / order codes are kept visible by default
+        XCTAssertNil(counts["ORDER_CODE"])
+        // Luhn-valid card & labeled account number are still scrubbed
+        XCTAssertEqual(counts["CREDIT_CARD"], 1)
+        XCTAssertEqual(counts["ACCOUNT_NUMBER"], 1)
         XCTAssertEqual(counts["EMAIL"], 1)
         XCTAssertEqual(counts["PHONE"], 1)
         XCTAssertEqual(counts["SSN"], 1)
         XCTAssertGreaterThanOrEqual(counts["PERSON"] ?? 0, 1)
         XCTAssertEqual(counts["STREET_ADDRESS"], 1)
         XCTAssertNil(counts["DATE"])
+
+        let withCodes = PIIScrubber.detectPIIInText(sample, options: ScrubOptions(redactOrderCodes: true))
+        XCTAssertEqual(withCodes["ORDER_CODE"], 1)
+        XCTAssertEqual(withCodes["ACCOUNT_NUMBER"], 2) // includes confirmation numeric run
 
         let withDates = PIIScrubber.detectPIIInText(sample, options: ScrubOptions(includeDates: true))
         XCTAssertEqual(withDates["DATE"], 1)

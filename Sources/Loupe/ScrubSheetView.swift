@@ -45,7 +45,8 @@ struct ScrubSheetView: View {
 
     private var previewArea: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 16) {
+            HStack(spacing: 14) {
+                Toggle("Order / conf. codes", isOn: $options.redactOrderCodes)
                 Toggle("Include dates", isOn: $options.includeDates)
                 Toggle("Redact orgs", isOn: $options.redactOrgs)
                 Toggle("Redact URLs", isOn: $options.redactURLs)
@@ -56,7 +57,7 @@ struct ScrubSheetView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Slider(value: $options.padding, in: 0...14, step: 1)
-                        .frame(width: 110)
+                        .frame(width: 100)
                 }
             }
             .padding(.horizontal)

@@ -25,14 +25,14 @@ private struct RegexRule {
     let entity: String
     let regex: NSRegularExpression
     let captureGroup: Int
-    let validate: ((String) -> Bool)?
+    let validate: ((_ match: String, _ line: String) -> Bool)?
 
     init(
         _ entity: String,
         _ pattern: String,
         options: NSRegularExpression.Options = [],
         captureGroup: Int = 0,
-        validate: ((String) -> Bool)? = nil
+        validate: ((_ match: String, _ line: String) -> Bool)? = nil
     ) {
         self.entity = entity
         self.regex = try! NSRegularExpression(pattern: pattern, options: options)
@@ -44,6 +44,13 @@ private struct RegexRule {
 /// Offline image OCR, PII detection, redaction, and metadata stripping using Apple frameworks only.
 public enum PIIScrubber {
     private static let isoDateRegex = try! NSRegularExpression(pattern: #"^\d{4}-\d{2}-\d{2}$"#)
+    private static let ssnExactRegex = try! NSRegularExpression(pattern: #"^\d{3}-\d{2}-\d{4}$"#)
+    private static let sensitiveNumberContext = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:account|acct|routing|iban|swift|card|debit|credit|visa|mastercard|amex|ssn|social\s+security|ein|tin|tax\s*id|policy|member\s*id|subscriber|license|passport|bank|wire|ach|dob|mrn)\b"#
+    )
+    private static let confirmationContext = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:confirmation|confirm(?:ed)?|order|receipt|invoice|reference|ref|tracking|ticket|reservation|booking|auth(?:orization)?|approval|claim|case)\s*(?:number|no\.?|code|id|#)?\b"#
+    )
 
     private static func isValidIPv4(_ s: String) -> Bool {
         let parts = s.split(separator: ".")
@@ -60,16 +67,64 @@ public enum PIIScrubber {
         return isoDateRegex.firstMatch(in: trimmed, range: range) != nil
     }
 
+    private static func isSSNFormat(_ s: String) -> Bool {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        return ssnExactRegex.firstMatch(in: trimmed, range: range) != nil
+    }
+
+    /// Standard Luhn checksum for distinguishing real payment card numbers from generic order/confirmation codes.
+    public static func passesLuhn(_ s: String) -> Bool {
+        let digits = s.compactMap { $0.wholeNumberValue }
+        guard digits.count >= 13 && digits.count <= 19 else { return false }
+        var sum = 0
+        for (idx, digit) in digits.reversed().enumerated() {
+            if idx % 2 == 1 {
+                let doubled = digit * 2
+                sum += doubled > 9 ? doubled - 9 : doubled
+            } else {
+                sum += digit
+            }
+        }
+        return sum % 10 == 0
+    }
+
+    private static func hasSensitiveContext(_ line: String) -> Bool {
+        let range = NSRange(line.startIndex..<line.endIndex, in: line)
+        return sensitiveNumberContext.firstMatch(in: line, range: range) != nil
+    }
+
+    private static func hasConfirmationContext(_ line: String) -> Bool {
+        let range = NSRange(line.startIndex..<line.endIndex, in: line)
+        return confirmationContext.firstMatch(in: line, range: range) != nil
+    }
+
+    private static func looksLikeCodeToken(_ text: String) -> Bool {
+        // Avoid mis-tagging alphanumeric codes (e.g. I88PQQXM9M) as personal names.
+        return text.contains(where: \.isNumber)
+    }
+
     private static func buildRegexRules(options: ScrubOptions) -> [RegexRule] {
         var rules: [RegexRule] = [
             RegexRule("EMAIL", #"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#),
             RegexRule("SSN", #"\b\d{3}-\d{2}-\d{4}\b"#),
             RegexRule("PHONE", #"(?<!\d)(?:\+?1[-.\s]?)?(?:\(\d{3}\)[-.\s]?|\d{3}[-.\s])\d{3}[-.\s]\d{4}(?!\d)"#),
-            RegexRule("LONG_NUMBER", #"\b(?:\d[ -]*?){8,19}\b"#) { match in
-                options.includeDates || !isISODate(match)
+            // Real payment cards (Luhn-valid 13-19 digits) are always redacted.
+            RegexRule("CREDIT_CARD", #"\b\d(?:[ -]*\d){12,18}\b"#) { match, _ in
+                passesLuhn(match)
             },
-            RegexRule("HASH_ID", #"#\d{3,}"#),
-            RegexRule("IP_ADDRESS", #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#, validate: isValidIPv4),
+            // Account/policy/routing numbers (8-19 digits): preserve confirmation/order codes by default.
+            RegexRule("ACCOUNT_NUMBER", #"\b\d(?:[ -]*\d){7,18}\b"#) { match, line in
+                if !options.includeDates && isISODate(match) { return false }
+                if isSSNFormat(match) { return false }   // already counted as SSN
+                if passesLuhn(match) { return false }    // already counted as CREDIT_CARD
+                if options.redactOrderCodes { return true }
+                if hasConfirmationContext(line) && !hasSensitiveContext(line) { return false }
+                return hasSensitiveContext(line)
+            },
+            RegexRule("IP_ADDRESS", #"\b(?:\d{1,3}\.){3}\d{1,3}\b"#) { match, _ in
+                isValidIPv4(match)
+            },
             RegexRule(
                 "PERSON",
                 #"(?i:customer|name|cardholder|bill\s+to|ship\s+to|recipient|patient|account\s+holder|attn|from|to)\s*:\s*([A-Z][a-zA-Z.'-]+(?:\s+[A-Z][a-zA-Z.'-]+){0,3})"#,
@@ -81,6 +136,9 @@ public enum PIIScrubber {
                 options: [.caseInsensitive]
             ),
         ]
+        if options.redactOrderCodes {
+            rules.append(RegexRule("ORDER_CODE", #"#\d{3,}"#))
+        }
         if options.redactURLs {
             rules.append(RegexRule("URL", #"\bhttps?://[^\s<>\"{}|\\^`\[\]]+"#))
         }
@@ -186,7 +244,7 @@ public enum PIIScrubber {
                     guard targetNSRange.location != NSNotFound,
                           let range = Range(targetNSRange, in: line) else { continue }
                     let snippet = String(line[range])
-                    if let validate = rule.validate, !validate(snippet) {
+                    if let validate = rule.validate, !validate(snippet, line) {
                         continue
                     }
                     addBox(entity: rule.entity, range: range)
@@ -203,6 +261,8 @@ public enum PIIScrubber {
                 options: nlOptions
             ) { tag, tokenRange in
                 guard let tag = tag else { return true }
+                let tokenText = String(line[tokenRange])
+                if looksLikeCodeToken(tokenText) { return true }
                 switch tag {
                 case .personalName:
                     var extended = tokenRange
@@ -254,7 +314,7 @@ public enum PIIScrubber {
                     guard targetNSRange.location != NSNotFound,
                           let range = Range(targetNSRange, in: line) else { continue }
                     let snippet = String(line[range])
-                    if let validate = rule.validate, !validate(snippet) {
+                    if let validate = rule.validate, !validate(snippet, line) {
                         continue
                     }
                     counts[rule.entity, default: 0] += 1
@@ -269,8 +329,9 @@ public enum PIIScrubber {
                 unit: .word,
                 scheme: .nameType,
                 options: nlOptions
-            ) { tag, _ in
+            ) { tag, tokenRange in
                 guard let tag = tag else { return true }
+                if looksLikeCodeToken(String(line[tokenRange])) { return true }
                 switch tag {
                 case .personalName: counts["PERSON", default: 0] += 1
                 case .placeName where !options.keepPlaces: counts["PLACE", default: 0] += 1

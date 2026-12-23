@@ -57,6 +57,7 @@ public enum FilingDestination: String, CaseIterable, Identifiable, Sendable {
 
 public struct ScrubOptions: Equatable, Sendable {
     public var includeDates: Bool
+    public var redactOrderCodes: Bool
     public var redactOrgs: Bool
     public var redactURLs: Bool
     public var keepPlaces: Bool
@@ -67,6 +68,7 @@ public struct ScrubOptions: Equatable, Sendable {
 
     public init(
         includeDates: Bool = false,
+        redactOrderCodes: Bool = false,
         redactOrgs: Bool = false,
         redactURLs: Bool = false,
         keepPlaces: Bool = false,
@@ -76,6 +78,7 @@ public struct ScrubOptions: Equatable, Sendable {
         fillBlue: CGFloat = 0
     ) {
         self.includeDates = includeDates
+        self.redactOrderCodes = redactOrderCodes
         self.redactOrgs = redactOrgs
         self.redactURLs = redactURLs
         self.keepPlaces = keepPlaces
