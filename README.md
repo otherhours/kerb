@@ -1,4 +1,8 @@
-# Kerb
+<p align="center">
+  <img src="Resources/app-icon-256.png" width="128" height="128" alt="Kerb app icon" />
+</p>
+
+<h1 align="center">Kerb</h1>
 
 A fast, local-first macOS screenshot and image triage app built with SwiftUI and Apple's built-in Vision & NaturalLanguage frameworks. Zero third-party dependencies, zero cloud calls.
 
