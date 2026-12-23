@@ -122,13 +122,13 @@ struct ContentView: View {
                 Text("Folders")
             }
 
-            Section("Filing & Skip") {
+            Section("Keep & Skip") {
                 HStack {
-                    Text("Archive:")
+                    Text("Keep in:")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button(model.customArchiveRoot?.lastPathComponent ?? "Source subfolders") {
+                    Button(model.customArchiveRoot.map { "\($0.lastPathComponent)/Keep" } ?? "Source/Keep") {
                         model.pickArchiveRoot()
                     }
                     .buttonStyle(.link)
@@ -384,10 +384,18 @@ struct ContentView: View {
                     model.openScrubSheet()
                 }
                 Divider()
-                ForEach(model.allDestinations) { dest in
-                    Button("File to \(dest.name)") {
-                        model.selection = [item.url]
-                        model.fileActiveOrSelected(intoFolderNamed: dest.name)
+                Button("Keep") {
+                    model.selection = [item.url]
+                    model.keepActiveOrSelected()
+                }
+                if !model.customMoveDestinations.isEmpty {
+                    Menu("Move to…") {
+                        ForEach(model.customMoveDestinations, id: \.self) { folder in
+                            Button(folder) {
+                                model.selection = [item.url]
+                                model.fileActiveOrSelected(intoFolderNamed: folder)
+                            }
+                        }
                     }
                 }
                 Divider()
@@ -418,11 +426,18 @@ struct ContentView: View {
             Text("\(model.selection.count) selected")
                 .font(.callout.weight(.semibold))
             Spacer()
-            ForEach(model.allDestinations) { dest in
-                Button {
-                    model.fileActiveOrSelected(intoFolderNamed: dest.name)
-                } label: {
-                    Label(dest.name, systemImage: dest.systemImage)
+            Button {
+                model.keepActiveOrSelected()
+            } label: {
+                Label("Keep", systemImage: FilingDestination.keep.systemImage)
+            }
+            if !model.customMoveDestinations.isEmpty {
+                Menu("Move to…") {
+                    ForEach(model.customMoveDestinations, id: \.self) { folder in
+                        Button(folder) {
+                            model.fileActiveOrSelected(intoFolderNamed: folder)
+                        }
+                    }
                 }
             }
             if model.filter != .skipped {
@@ -543,6 +558,9 @@ struct ActionQueueView: View {
                     model.step(by: 1)
                 }
                 return .handled
+            case "k":
+                model.keepActiveOrSelected()
+                return .handled
             case "s":
                 model.openScrubSheet()
                 return .handled
@@ -552,12 +570,6 @@ struct ActionQueueView: View {
             case "g":
                 model.viewMode = .grid
                 return .handled
-            case "1", "2", "3", "4", "5", "6", "7", "8", "9":
-                if let digit = Int(String(press.characters)) {
-                    model.fileByShortcutIndex(digit - 1)
-                    return .handled
-                }
-                return .ignored
             default:
                 return .ignored
             }
@@ -615,7 +627,7 @@ struct ActionQueueView: View {
             Button {
                 showAddAction = true
             } label: {
-                Label("Actions…", systemImage: "plus.circle")
+                Label("Subfolders…", systemImage: "folder.badge.plus")
             }
             .controlSize(.small)
             .popover(isPresented: $showAddAction) {
@@ -652,30 +664,45 @@ struct ActionQueueView: View {
     }
 
     private var actionBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Button { model.step(by: -1) } label: {
                 Image(systemName: "chevron.left")
             }
             .help("Previous (←)")
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Array(model.allDestinations.enumerated()), id: \.element.id) { idx, dest in
-                        let keyHint = idx < 9 ? "\(idx + 1) " : ""
-                        Button {
-                            model.fileActiveOrSelected(intoFolderNamed: dest.name)
-                        } label: {
-                            Label("\(keyHint)\(dest.name)", systemImage: dest.systemImage)
+            Button {
+                model.keepActiveOrSelected()
+            } label: {
+                Label("Keep (K)", systemImage: FilingDestination.keep.systemImage)
+            }
+            .buttonStyle(.borderedProminent)
+            .help("Move to Keep/ and advance (K or ⌘K)")
+
+            if !model.customMoveDestinations.isEmpty {
+                Menu {
+                    ForEach(model.customMoveDestinations, id: \.self) { folder in
+                        Button(folder) {
+                            model.fileActiveOrSelected(intoFolderNamed: folder)
                         }
                     }
-
-                    Button {
-                        model.openScrubSheet()
-                    } label: {
-                        Label("S Scrub", systemImage: "shield.lefthalf.filled")
+                    Divider()
+                    Button("Manage Subfolders…") {
+                        showAddAction = true
                     }
+                } label: {
+                    Label("Move to…", systemImage: "folder")
                 }
             }
+
+            Divider()
+                .frame(height: 18)
+
+            Button {
+                model.openScrubSheet()
+            } label: {
+                Label("Scrub PII (S)", systemImage: "shield.lefthalf.filled")
+            }
+            .help("Side action: redact PII and strip metadata")
 
             Spacer(minLength: 4)
 
@@ -691,7 +718,7 @@ struct ActionQueueView: View {
                 } label: {
                     Label("Skip (Space)", systemImage: "forward.end.fill")
                 }
-                .help("Permanently skip this photo from the Action Queue")
+                .help("Leave file in place and permanently hide from Queue")
             }
 
             Button(role: .destructive) {
@@ -709,9 +736,9 @@ struct ActionQueueView: View {
 
     private var customActionsPopover: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Custom Queue Actions")
+            Text("Optional Subfolders")
                 .font(.headline)
-            Text("Each action files the current photo into a subfolder under your archive destination and auto-advances.")
+            Text("By default Keep moves photos to Keep/ (ready for Capacities). Add extra subfolders here if you want a one-off Move to… option.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -810,11 +837,6 @@ struct ActionQueueView: View {
                             .controlSize(.small)
                             .buttonStyle(.borderless)
                         }
-                        Toggle("Auto-rename when filing", isOn: $model.autoRenameOnFile)
-                            .font(.caption2)
-                            .onChange(of: model.autoRenameOnFile) { _, _ in
-                                model.saveAutoRenamePreference()
-                            }
                     }
 
                     Divider()
@@ -871,7 +893,7 @@ struct ActionQueueView: View {
                 }
                 .controlSize(.small)
 
-                Text("Keys: 1–9 file actions · S scrub · Space permanent skip · ⌫ trash · ←/→ browse · G grid · ⌘Z undo")
+                Text("Keys: K keep · Space skip permanently · ⌫ trash · S scrub PII · O Finder · ←/→ browse · G grid · ⌘Z undo")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .padding(.top, 6)
@@ -951,12 +973,22 @@ struct InlinePreviewPane: View {
             Divider()
 
             HStack(spacing: 8) {
-                ForEach(model.allDestinations) { dest in
-                    Button {
-                        model.selection = [item.url]
-                        model.fileActiveOrSelected(intoFolderNamed: dest.name)
-                    } label: {
-                        Label(dest.name, systemImage: dest.systemImage)
+                Button {
+                    model.selection = [item.url]
+                    model.keepActiveOrSelected()
+                } label: {
+                    Label("Keep", systemImage: FilingDestination.keep.systemImage)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                if !model.customMoveDestinations.isEmpty {
+                    Menu("Move to…") {
+                        ForEach(model.customMoveDestinations, id: \.self) { folder in
+                            Button(folder) {
+                                model.selection = [item.url]
+                                model.fileActiveOrSelected(intoFolderNamed: folder)
+                            }
+                        }
                     }
                     .controlSize(.small)
                 }

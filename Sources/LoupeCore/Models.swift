@@ -32,27 +32,13 @@ public enum ImageBucket: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 public enum FilingDestination: String, CaseIterable, Identifiable, Sendable {
-    case receipts = "Receipts"
-    case statements = "Statements"
     case keep = "Keep"
 
     public var id: String { rawValue }
 
-    public var shortcutHint: String {
-        switch self {
-        case .receipts: return "R"
-        case .statements: return "T"
-        case .keep: return "K"
-        }
-    }
+    public var shortcutHint: String { "K" }
 
-    public var systemImage: String {
-        switch self {
-        case .receipts: return "receipt"
-        case .statements: return "building.columns"
-        case .keep: return "bookmark.fill"
-        }
-    }
+    public var systemImage: String { "bookmark.fill" }
 }
 
 public struct ScrubOptions: Equatable, Sendable {

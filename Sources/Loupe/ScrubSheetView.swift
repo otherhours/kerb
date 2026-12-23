@@ -138,21 +138,6 @@ struct ScrubSheetView: View {
                     .padding(.trailing, 4)
             }
 
-            Menu("Scrub, File & Trash Original") {
-                ForEach(model.allDestinations) { dest in
-                    Button("→ \(dest.name)") {
-                        guard let outcome else { return }
-                        model.saveScrubbed(
-                            source: item,
-                            redactedImage: outcome.redactedImage,
-                            filingFolder: dest.name,
-                            trashOriginal: true
-                        )
-                    }
-                }
-            }
-            .disabled(outcome == nil || isProcessing)
-
             Button("Save Copy") {
                 guard let outcome else { return }
                 model.saveScrubbed(source: item, redactedImage: outcome.redactedImage, trashOriginal: false)
@@ -162,6 +147,17 @@ struct ScrubSheetView: View {
             Button("Save & Trash Original") {
                 guard let outcome else { return }
                 model.saveScrubbed(source: item, redactedImage: outcome.redactedImage, trashOriginal: true)
+            }
+            .disabled(outcome == nil || isProcessing)
+
+            Button("Save to Keep & Trash Original") {
+                guard let outcome else { return }
+                model.saveScrubbed(
+                    source: item,
+                    redactedImage: outcome.redactedImage,
+                    filingFolder: FilingDestination.keep.rawValue,
+                    trashOriginal: true
+                )
             }
             .buttonStyle(.borderedProminent)
             .disabled(outcome == nil || isProcessing)

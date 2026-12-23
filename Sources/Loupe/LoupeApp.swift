@@ -33,21 +33,13 @@ struct LoupeApp: App {
 
                 Divider()
 
+                Button("Keep") { model.keepActiveOrSelected() }
+                    .keyboardShortcut("k", modifiers: .command)
+                    .disabled(model.actionTargetItems.isEmpty)
+
                 Button("Skip Permanently") { model.skipActiveOrSelected() }
                     .keyboardShortcut("k", modifiers: [.command, .shift])
                     .disabled(model.actionTargetItems.isEmpty || model.filter == .skipped)
-
-                Button("File to Receipts") { model.fileActiveOrSelected(into: .receipts) }
-                    .keyboardShortcut("1", modifiers: .command)
-                    .disabled(model.actionTargetItems.isEmpty)
-
-                Button("File to Statements") { model.fileActiveOrSelected(into: .statements) }
-                    .keyboardShortcut("2", modifiers: .command)
-                    .disabled(model.actionTargetItems.isEmpty)
-
-                Button("File to Keep") { model.fileActiveOrSelected(into: .keep) }
-                    .keyboardShortcut("3", modifiers: .command)
-                    .disabled(model.actionTargetItems.isEmpty)
 
                 Button("Scrub PII…") { model.openScrubSheet() }
                     .keyboardShortcut("s", modifiers: [.command, .shift])

@@ -80,7 +80,6 @@ final class AppModel: ObservableObject {
     @Published var customDestinations: [String] = []
     @Published var includeSubfolders = false
     @Published var hideScrubbed = false
-    @Published var autoRenameOnFile = false
     @Published var thumbnailSize: Double = 320
     @Published var showPreviewPane = false
 
@@ -114,7 +113,6 @@ final class AppModel: ObservableObject {
     private let foldersKey = "loupe.savedFolders"
     private let archiveKey = "loupe.archiveRoot"
     private let customDestKey = "loupe.customDestinations"
-    private let autoRenameKey = "loupe.autoRenameOnFile"
 
     init() {
         restorePreferences()
@@ -123,14 +121,14 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var customMoveDestinations: [String] {
+        customDestinations.filter { $0.caseInsensitiveCompare(FilingDestination.keep.rawValue) != .orderedSame }
+    }
+
     var allDestinations: [QueueDestination] {
-        var list = FilingDestination.allCases.map {
-            QueueDestination(name: $0.rawValue, systemImage: $0.systemImage, isCustom: false)
-        }
-        for name in customDestinations {
-            if !list.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
-                list.append(QueueDestination(name: name, systemImage: "folder.fill", isCustom: true))
-            }
+        var list = [QueueDestination(name: FilingDestination.keep.rawValue, systemImage: FilingDestination.keep.systemImage, isCustom: false)]
+        for name in customMoveDestinations {
+            list.append(QueueDestination(name: name, systemImage: "folder.fill", isCustom: true))
         }
         return list
     }
@@ -264,13 +262,13 @@ final class AppModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         customArchiveRoot = url.standardizedFileURL
         persistPreferences()
-        showToast("Filing into \(url.lastPathComponent)/<Action>")
+        showToast("Keep folder set to \(url.lastPathComponent)/Keep")
     }
 
     func clearArchiveRoot() {
         customArchiveRoot = nil
         persistPreferences()
-        showToast("Filing into subfolders of each source folder")
+        showToast("Keeping into <source folder>/Keep")
     }
 
     func addCustomDestination(_ rawName: String) {
@@ -284,7 +282,7 @@ final class AppModel: ObservableObject {
         }
         customDestinations.append(cleaned)
         persistPreferences()
-        showToast("Added action → \(cleaned)")
+        showToast("Added subfolder → \(cleaned)")
     }
 
     func removeCustomDestination(_ name: String) {
@@ -321,11 +319,6 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(folders.map(\.path), forKey: foldersKey)
         UserDefaults.standard.set(customArchiveRoot?.path, forKey: archiveKey)
         UserDefaults.standard.set(customDestinations, forKey: customDestKey)
-        UserDefaults.standard.set(autoRenameOnFile, forKey: autoRenameKey)
-    }
-
-    func saveAutoRenamePreference() {
-        persistPreferences()
     }
 
     private func restorePreferences() {
@@ -340,7 +333,6 @@ final class AppModel: ObservableObject {
         if let saved = UserDefaults.standard.stringArray(forKey: customDestKey) {
             customDestinations = saved
         }
-        autoRenameOnFile = UserDefaults.standard.bool(forKey: autoRenameKey)
     }
 
     // MARK: - Reload & Offline OCR Scan
@@ -583,6 +575,10 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func keepActiveOrSelected() {
+        fileActiveOrSelected(into: .keep)
+    }
+
     func fileActiveOrSelected(intoFolderNamed folderName: String) {
         let targets = actionTargetItems
         guard !targets.isEmpty else { return }
@@ -591,9 +587,8 @@ final class AppModel: ObservableObject {
         var moved = 0
         for item in targets {
             let root = customArchiveRoot ?? item.sourceRoot
-            let newStem = autoRenameOnFile ? suggestedStem(for: item) : nil
             do {
-                try organizer.file(item.url, intoFolderNamed: folderName, archiveRoot: root, renamedStem: newStem)
+                try organizer.file(item.url, intoFolderNamed: folderName, archiveRoot: root)
                 ThumbnailCache.shared.invalidate(for: item.url)
                 removeItemLocally(item.url)
                 moved += 1
@@ -605,18 +600,14 @@ final class AppModel: ObservableObject {
         syncUndoState()
         activeURL = nextCandidate
         if moved > 0 {
-            showToast("Filed \(moved) image(s) → \(folderName)")
+            showToast(folderName == FilingDestination.keep.rawValue
+                ? "Kept \(moved) image(s) → Keep/"
+                : "Moved \(moved) image(s) → \(folderName)/")
         }
     }
 
     func fileActiveOrSelected(into destination: FilingDestination) {
         fileActiveOrSelected(intoFolderNamed: destination.rawValue)
-    }
-
-    func fileByShortcutIndex(_ index: Int) {
-        let dests = allDestinations
-        guard index >= 0, index < dests.count else { return }
-        fileActiveOrSelected(intoFolderNamed: dests[index].name)
     }
 
     func undoLastAction() {
@@ -658,14 +649,7 @@ final class AppModel: ObservableObject {
         } else {
             saveDir = source.url.deletingLastPathComponent()
         }
-        let targetStem: String
-        if autoRenameOnFile {
-            let base = suggestedStem(for: source)
-            targetStem = base.hasSuffix(".scrubbed") ? base : "\(base).scrubbed"
-        } else {
-            targetStem = "\(source.stem).scrubbed"
-        }
-        let targetName = "\(targetStem).png"
+        let targetName = "\(source.stem).scrubbed.png"
         let uniqueDst = FileOrganizer().uniqueDestinationURL(in: saveDir, fileName: targetName)
 
         do {

@@ -84,12 +84,12 @@ final class LoupeCoreTests: XCTestCase {
         let src = tmp.appendingPathComponent("receipt.png")
         try Data("hello".utf8).write(to: src)
 
-        let existingReceipts = tmp.appendingPathComponent("Receipts", isDirectory: true)
-        try FileManager.default.createDirectory(at: existingReceipts, withIntermediateDirectories: true)
-        try Data("existing".utf8).write(to: existingReceipts.appendingPathComponent("receipt.png"))
+        let existingKeep = tmp.appendingPathComponent("Keep", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingKeep, withIntermediateDirectories: true)
+        try Data("existing".utf8).write(to: existingKeep.appendingPathComponent("receipt.png"))
 
         let organizer = FileOrganizer()
-        let record = try organizer.file(src, into: .receipts, archiveRoot: tmp)
+        let record = try organizer.file(src, into: .keep, archiveRoot: tmp)
         XCTAssertEqual(record.movedURL.lastPathComponent, "receipt-2.png")
         XCTAssertFalse(FileManager.default.fileExists(atPath: src.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: record.movedURL.path))
