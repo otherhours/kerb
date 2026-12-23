@@ -146,6 +146,61 @@ final class LoupeCoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: record.movedURL.path))
     }
 
+    func testSmartNamerExtractsDateVendorBucketAndAmount() {
+        let receiptOCR = """
+        Print this Page
+        Your payment has been successfully processed.
+        BlueCross BlueShield
+        Confirmation Number: I88PQQXM9M
+        Payment Date: 12/13/2026
+        Payment Amount: $185.93
+        """
+        let receiptStem = SmartNamer.suggestStem(
+            ocrText: receiptOCR,
+            bucket: .receipt,
+            originalFileName: "main.scrubbed.png",
+            fallbackDate: Date(timeIntervalSince1970: 0)
+        )
+        XCTAssertTrue(receiptStem.hasPrefix("2026-12-13 "))
+        XCTAssertTrue(receiptStem.contains("BlueCross"))
+        XCTAssertTrue(receiptStem.contains("Receipt"))
+        XCTAssertTrue(receiptStem.contains("$185.93"))
+        XCTAssertTrue(receiptStem.hasSuffix(".scrubbed"))
+
+        let docOCR = """
+        No project
+        Worked for 23s
+        Organizing scripts in Raycast
+        Details about local tools and automation.
+        """
+        let docStem = SmartNamer.suggestStem(
+            ocrText: docOCR,
+            bucket: .document,
+            originalFileName: "Screenshot 2026-12-19 at 1.43.14 PM.png",
+            fallbackDate: Date(timeIntervalSince1970: 1_766_145_600)
+        )
+        XCTAssertTrue(docStem.contains("Organizing scripts in Raycast"))
+    }
+
+    func testFileOrganizerRenameAndUndo() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loupe-rename-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let src = tmp.appendingPathComponent("Screenshot 1.png")
+        try Data("png".utf8).write(to: src)
+
+        let organizer = FileOrganizer()
+        let record = try organizer.rename(src, toStem: "2026-12-13 BlueCross Receipt $185.93")
+        XCTAssertEqual(record.movedURL.lastPathComponent, "2026-12-13 BlueCross Receipt $185.93.png")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: record.movedURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: src.path))
+
+        _ = try organizer.undoLast()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: src.path))
+    }
+
     func testPIIScrubberEndToEndAndStripsGPSMetadata() throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("loupe-scrub-\(UUID().uuidString)", isDirectory: true)

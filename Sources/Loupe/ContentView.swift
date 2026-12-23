@@ -502,7 +502,9 @@ struct ActionQueueView: View {
     @State private var showOCR = false
     @State private var showAddAction = false
     @State private var newActionName = ""
+    @State private var draftStem = ""
     @FocusState private var isFocused: Bool
+    @FocusState private var isRenameFocused: Bool
 
     var body: some View {
         HSplitView {
@@ -523,7 +525,7 @@ struct ActionQueueView: View {
         .focused($isFocused)
         .onAppear { isFocused = true }
         .onKeyPress { press in
-            guard !showAddAction else { return .ignored }
+            guard !showAddAction && !isRenameFocused else { return .ignored }
             switch press.key {
             case .leftArrow:
                 model.step(by: -1)
@@ -562,11 +564,17 @@ struct ActionQueueView: View {
         }
         .task(id: item.url) {
             actualSize = false
-            if !showAddAction { isFocused = true }
+            draftStem = model.suggestedStem(for: item)
+            if !showAddAction && !isRenameFocused { isFocused = true }
             let url = item.url
             fullImage = await Task.detached(priority: .userInitiated) {
                 try? PIIScrubber.loadCleanImage(url: url)
             }.value
+        }
+        .onChange(of: item.scan) { _, _ in
+            if !isRenameFocused {
+                draftStem = model.suggestedStem(for: item)
+            }
         }
     }
 
@@ -774,6 +782,43 @@ struct ActionQueueView: View {
                 Divider()
 
                 if let scan = item.scan {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Suggested Name (OCR)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        TextField("Filename", text: $draftStem)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .focused($isRenameFocused)
+                            .onSubmit {
+                                model.renameItem(item, toStem: draftStem)
+                                isRenameFocused = false
+                                isFocused = true
+                            }
+                        HStack {
+                            Button("Rename") {
+                                model.renameItem(item, toStem: draftStem)
+                                isRenameFocused = false
+                                isFocused = true
+                            }
+                            .controlSize(.small)
+                            .disabled(draftStem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftStem == item.stem)
+
+                            Button("Reset") {
+                                draftStem = model.suggestedStem(for: item)
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderless)
+                        }
+                        Toggle("Auto-rename when filing", isOn: $model.autoRenameOnFile)
+                            .font(.caption2)
+                            .onChange(of: model.autoRenameOnFile) { _, _ in
+                                model.saveAutoRenamePreference()
+                            }
+                    }
+
+                    Divider()
+
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Detected PII")
                             .font(.caption.weight(.semibold))

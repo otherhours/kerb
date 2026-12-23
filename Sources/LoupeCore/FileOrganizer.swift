@@ -74,11 +74,13 @@ public final class FileOrganizer {
     public func file(
         _ url: URL,
         intoFolderNamed folderName: String,
-        archiveRoot: URL
+        archiveRoot: URL,
+        renamedStem: String? = nil
     ) throws -> UndoRecord {
         let folder = archiveRoot.appendingPathComponent(folderName, isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        let target = uniqueDestinationURL(in: folder, fileName: url.lastPathComponent)
+        let fileName = makeFileName(for: url, newStem: renamedStem)
+        let target = uniqueDestinationURL(in: folder, fileName: fileName)
         try fm.moveItem(at: url, to: target)
         let record = UndoRecord(
             kind: .fileMove,
@@ -88,6 +90,38 @@ public final class FileOrganizer {
         )
         undoStack.append(record)
         return record
+    }
+
+    @discardableResult
+    public func rename(_ url: URL, toStem newStem: String) throws -> UndoRecord {
+        let parent = url.deletingLastPathComponent()
+        let fileName = makeFileName(for: url, newStem: newStem)
+        let target = uniqueDestinationURL(in: parent, fileName: fileName)
+        guard target.standardizedFileURL != url.standardizedFileURL else {
+            return UndoRecord(
+                kind: .fileMove,
+                originalURL: url,
+                movedURL: url,
+                actionDescription: "Unchanged \(url.lastPathComponent)"
+            )
+        }
+        try fm.moveItem(at: url, to: target)
+        let record = UndoRecord(
+            kind: .fileMove,
+            originalURL: url,
+            movedURL: target,
+            actionDescription: "Rename \(url.lastPathComponent) → \(target.lastPathComponent)"
+        )
+        undoStack.append(record)
+        return record
+    }
+
+    private func makeFileName(for url: URL, newStem: String?) -> String {
+        guard let rawStem = newStem else { return url.lastPathComponent }
+        let safe = SmartNamer.sanitizeFileName(rawStem)
+        guard !safe.isEmpty else { return url.lastPathComponent }
+        let ext = url.pathExtension
+        return ext.isEmpty ? safe : "\(safe).\(ext)"
     }
 
     @discardableResult

@@ -80,6 +80,7 @@ final class AppModel: ObservableObject {
     @Published var customDestinations: [String] = []
     @Published var includeSubfolders = false
     @Published var hideScrubbed = false
+    @Published var autoRenameOnFile = false
     @Published var thumbnailSize: Double = 320
     @Published var showPreviewPane = false
 
@@ -113,6 +114,7 @@ final class AppModel: ObservableObject {
     private let foldersKey = "loupe.savedFolders"
     private let archiveKey = "loupe.archiveRoot"
     private let customDestKey = "loupe.customDestinations"
+    private let autoRenameKey = "loupe.autoRenameOnFile"
 
     init() {
         restorePreferences()
@@ -319,6 +321,11 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(folders.map(\.path), forKey: foldersKey)
         UserDefaults.standard.set(customArchiveRoot?.path, forKey: archiveKey)
         UserDefaults.standard.set(customDestinations, forKey: customDestKey)
+        UserDefaults.standard.set(autoRenameOnFile, forKey: autoRenameKey)
+    }
+
+    func saveAutoRenamePreference() {
+        persistPreferences()
     }
 
     private func restorePreferences() {
@@ -333,6 +340,7 @@ final class AppModel: ObservableObject {
         if let saved = UserDefaults.standard.stringArray(forKey: customDestKey) {
             customDestinations = saved
         }
+        autoRenameOnFile = UserDefaults.standard.bool(forKey: autoRenameKey)
     }
 
     // MARK: - Reload & Offline OCR Scan
@@ -527,6 +535,54 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func suggestedStem(for item: ImageItem) -> String {
+        guard let scan = item.scan else { return item.stem }
+        return SmartNamer.suggestStem(
+            ocrText: scan.ocrText,
+            bucket: scan.bucket,
+            originalFileName: item.fileName,
+            fallbackDate: item.createdAt
+        )
+    }
+
+    func renameItem(_ item: ImageItem, toStem newStem: String) {
+        let safe = SmartNamer.sanitizeFileName(newStem)
+        guard !safe.isEmpty else { return }
+        do {
+            let record = try organizer.rename(item.url, toStem: safe)
+            guard record.movedURL != item.url else { return }
+            ThumbnailCache.shared.invalidate(for: item.url)
+            syncUndoState()
+            let newURL = record.movedURL.standardizedFileURL
+            if let scan = item.scan {
+                Task {
+                    await cache.remove(url: item.url)
+                    await cache.store(url: newURL, fileSize: item.fileSize, modifiedAt: item.modifiedAt, result: scan)
+                    await cache.flush()
+                }
+            }
+            if let idx = items.firstIndex(where: { $0.url == item.url }) {
+                items[idx] = ImageItem(
+                    url: newURL,
+                    sourceRoot: item.sourceRoot,
+                    fileSize: item.fileSize,
+                    modifiedAt: item.modifiedAt,
+                    createdAt: item.createdAt,
+                    scan: item.scan
+                )
+            }
+            if selection.remove(item.url) != nil {
+                selection.insert(newURL)
+            }
+            if activeURL == item.url {
+                activeURL = newURL
+            }
+            showToast("Renamed → \(newURL.lastPathComponent)")
+        } catch {
+            lastError = "Could not rename \(item.fileName): \(error.localizedDescription)"
+        }
+    }
+
     func fileActiveOrSelected(intoFolderNamed folderName: String) {
         let targets = actionTargetItems
         guard !targets.isEmpty else { return }
@@ -535,8 +591,9 @@ final class AppModel: ObservableObject {
         var moved = 0
         for item in targets {
             let root = customArchiveRoot ?? item.sourceRoot
+            let newStem = autoRenameOnFile ? suggestedStem(for: item) : nil
             do {
-                try organizer.file(item.url, intoFolderNamed: folderName, archiveRoot: root)
+                try organizer.file(item.url, intoFolderNamed: folderName, archiveRoot: root, renamedStem: newStem)
                 ThumbnailCache.shared.invalidate(for: item.url)
                 removeItemLocally(item.url)
                 moved += 1
@@ -601,7 +658,14 @@ final class AppModel: ObservableObject {
         } else {
             saveDir = source.url.deletingLastPathComponent()
         }
-        let targetName = "\(source.stem).scrubbed.png"
+        let targetStem: String
+        if autoRenameOnFile {
+            let base = suggestedStem(for: source)
+            targetStem = base.hasSuffix(".scrubbed") ? base : "\(base).scrubbed"
+        } else {
+            targetStem = "\(source.stem).scrubbed"
+        }
+        let targetName = "\(targetStem).png"
         let uniqueDst = FileOrganizer().uniqueDestinationURL(in: saveDir, fileName: targetName)
 
         do {
