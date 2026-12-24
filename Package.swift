@@ -1,10 +1,10 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
   name: "Kerb",
   platforms: [
-    .macOS(.v14),
+    .macOS(.v26),
   ],
   products: [
     .executable(name: "Kerb", targets: ["Kerb"]),
@@ -13,17 +13,26 @@ let package = Package(
   targets: [
     .target(
       name: "KerbCore",
-      path: "Sources/KerbCore"
+      path: "Sources/KerbCore",
+      swiftSettings: [
+        .swiftLanguageMode(.v5),
+      ]
     ),
     .executableTarget(
       name: "Kerb",
       dependencies: ["KerbCore"],
-      path: "Sources/Kerb"
+      path: "Sources/Kerb",
+      swiftSettings: [
+        .swiftLanguageMode(.v5),
+      ]
     ),
     .testTarget(
       name: "KerbCoreTests",
       dependencies: ["KerbCore"],
-      path: "Tests/KerbCoreTests"
+      path: "Tests/KerbCoreTests",
+      swiftSettings: [
+        .swiftLanguageMode(.v5),
+      ]
     ),
   ]
 )
