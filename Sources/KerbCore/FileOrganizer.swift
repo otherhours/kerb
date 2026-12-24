@@ -386,7 +386,8 @@ public final class FileOrganizer {
                         sourceRoot: standardizedRoot,
                         fileSize: Int64(vals.fileSize ?? 0),
                         modifiedAt: modified,
-                        createdAt: created
+                        createdAt: created,
+                        isScreenCapture: ScreenshotMetadata.isScreenCapture(url: standardized)
                     )
                     onEntry(checkedEntries, foundImages, skippedDirectories, item)
                     return false

@@ -59,6 +59,9 @@ struct KerbApp: App {
                     .keyboardShortcut(.delete, modifiers: .command)
                     .disabled(model.actionTargetItems.isEmpty)
 
+                Button("Sweep Throwaways…") { model.showSweepSheet = true }
+                    .disabled(model.folders.isEmpty)
+
                 Divider()
 
                 Button("Rescan Current Folders") { model.reload(forceRescan: true) }

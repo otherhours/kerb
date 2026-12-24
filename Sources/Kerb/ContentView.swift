@@ -36,6 +36,10 @@ struct ContentView: View {
             ScrubSheetView(item: item)
                 .environmentObject(model)
         }
+        .sheet(isPresented: $model.showSweepSheet) {
+            SweepSheetView()
+                .environmentObject(model)
+        }
         .alert(
             "Action Failed",
             isPresented: Binding(
@@ -321,6 +325,15 @@ struct ContentView: View {
                 }
             }
 
+            if model.count(for: .throwaways) > 0 {
+                Button {
+                    model.showSweepSheet = true
+                } label: {
+                    Label("Sweep \(model.count(for: .throwaways))", systemImage: "trash.circle")
+                }
+                .help("Review and move old UI / Chat screenshots to Trash")
+            }
+
             Button {
                 model.undoLastAction()
             } label: {
@@ -347,6 +360,7 @@ struct ContentView: View {
         } else {
             let visible = model.filteredItems
             VStack(spacing: 0) {
+                throwawaysBanner
                 largeFolderBanner
 
                 if visible.isEmpty {
@@ -369,6 +383,45 @@ struct ContentView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var throwawaysBanner: some View {
+        if model.filter == .throwaways {
+            HStack(spacing: 10) {
+                Image(systemName: "trash.circle")
+                    .foregroundStyle(.secondary)
+                Text("macOS screenshots classified as UI / Chat and untouched older than:")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("Older than", selection: $model.throwawayAgeThreshold) {
+                    ForEach(ThrowawayAgeThreshold.allCases) { threshold in
+                        Text(threshold.label).tag(threshold)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 100)
+                Spacer()
+                if model.unscannedCount > 0 {
+                    Button("Scan All (\(model.unscannedCount))") {
+                        model.startFullBackgroundScan()
+                    }
+                    .controlSize(.small)
+                }
+                Button(role: .destructive) {
+                    model.showSweepSheet = true
+                } label: {
+                    Label("Sweep \(model.count(for: .throwaways))…", systemImage: "trash")
+                }
+                .controlSize(.small)
+                .disabled(model.count(for: .throwaways) == 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(.bar)
+            Divider()
         }
     }
 
@@ -470,20 +523,56 @@ struct ContentView: View {
 
     private var queueClearState: some View {
         let skippedCount = model.totalSkippedInLoadedFolders
+        let icon: String = {
+            switch model.filter {
+            case .skipped: return "forward.end"
+            case .screenshots: return "camera.viewfinder"
+            case .throwaways: return "trash.circle"
+            default: return "checkmark.circle"
+            }
+        }()
+        let title: String = {
+            switch model.filter {
+            case .skipped: return "No Skipped Images"
+            case .screenshots: return "No Screenshots Found"
+            case .throwaways: return "No Throwaway Screenshots"
+            default: return "Queue Clear"
+            }
+        }()
+        let message: String = {
+            switch model.filter {
+            case .skipped:
+                return "Images you permanently skip from the queue will show up here so you can revisit them anytime."
+            case .screenshots:
+                return "No images in the current folders carry macOS screenshot metadata (kMDItemIsScreenCapture)."
+            case .throwaways:
+                let base = "Only scanned macOS screenshots classified as UI / Chat and untouched older than \(model.throwawayAgeThreshold.label) appear here."
+                if model.unscannedCount > 0 {
+                    return "\(base) \(model.unscannedCount.formatted()) image(s) haven't been OCR'd yet."
+                }
+                return base
+            default:
+                return "Everything in this view has been handled\(skippedCount > 0 ? " (\(skippedCount) skipped permanently)" : "")."
+            }
+        }()
         return VStack(spacing: 14) {
-            Image(systemName: model.filter == .skipped ? "forward.end" : "checkmark.circle")
+            Image(systemName: icon)
                 .font(.system(size: 52, weight: .light))
-                .foregroundStyle(model.filter == .skipped ? Color.secondary : Color.green)
-            Text(model.filter == .skipped ? "No Skipped Images" : "Queue Clear")
+                .foregroundStyle(model.filter == .skipped || model.filter == .screenshots ? Color.secondary : Color.green)
+            Text(title)
                 .font(.title2.weight(.semibold))
-            Text(model.filter == .skipped
-                ? "Images you permanently skip from the queue will show up here so you can revisit them anytime."
-                : "Everything in this view has been handled\(skippedCount > 0 ? " (\(skippedCount) skipped permanently)" : "").")
+            Text(message)
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
             HStack(spacing: 10) {
+                if model.filter == .throwaways && model.unscannedCount > 0 {
+                    Button("Scan All Remaining") {
+                        model.startFullBackgroundScan()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
                 if skippedCount > 0 && model.filter != .skipped {
                     Button("Review Skipped (\(skippedCount))") {
                         model.filter = .skipped
@@ -518,6 +607,10 @@ struct ContentView: View {
                 Button("Add Folder…") { model.pickFolders() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
+                Button("Use Downloads") {
+                    model.addFolders([FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")])
+                }
+                .controlSize(.large)
                 Button("Use Desktop") {
                     model.addFolders([FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")])
                 }
@@ -1016,6 +1109,13 @@ struct ActionQueueView: View {
                             Text("Bucket").foregroundStyle(.secondary)
                             Label(scan.bucket.label, systemImage: scan.bucket.systemImage)
                         }
+                    }
+                    GridRow {
+                        Text("Source").foregroundStyle(.secondary)
+                        Label(
+                            item.isScreenCapture ? "Screenshot" : "Image file",
+                            systemImage: item.isScreenCapture ? "camera.viewfinder" : "photo"
+                        )
                     }
                     GridRow {
                         Text("Modified").foregroundStyle(.secondary)

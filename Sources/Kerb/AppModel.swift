@@ -11,6 +11,8 @@ enum ViewMode: String, CaseIterable, Identifiable {
 
 enum SidebarFilter: String, CaseIterable, Identifiable {
     case all
+    case screenshots
+    case throwaways
     case financial
     case uiChat
     case hasPII
@@ -24,6 +26,8 @@ enum SidebarFilter: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .all: return "Queue"
+        case .screenshots: return "Screenshots"
+        case .throwaways: return "Throwaways"
         case .financial: return "Receipts & Statements"
         case .uiChat: return "UI / Chat"
         case .hasPII: return "Contains PII"
@@ -37,6 +41,8 @@ enum SidebarFilter: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .all: return "tray.full"
+        case .screenshots: return "camera.viewfinder"
+        case .throwaways: return "trash.circle"
         case .financial: return "receipt"
         case .uiChat: return "macwindow"
         case .hasPII: return "exclamationmark.shield"
@@ -68,6 +74,8 @@ enum SortOrder: String, CaseIterable, Identifiable {
 
 struct FilterCounts: Equatable {
     var all = 0
+    var screenshots = 0
+    var throwaways = 0
     var financial = 0
     var uiChat = 0
     var hasPII = 0
@@ -79,6 +87,8 @@ struct FilterCounts: Equatable {
     subscript(_ filter: SidebarFilter) -> Int {
         switch filter {
         case .all: return all
+        case .screenshots: return screenshots
+        case .throwaways: return throwaways
         case .financial: return financial
         case .uiChat: return uiChat
         case .hasPII: return hasPII
@@ -117,6 +127,14 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(pruneDevDirectories, forKey: pruneDevKey)
         }
     }
+    @Published var throwawayAgeThreshold: ThrowawayAgeThreshold = .threeDays {
+        didSet {
+            guard throwawayAgeThreshold != oldValue else { return }
+            UserDefaults.standard.set(throwawayAgeThreshold.rawValue, forKey: throwawayAgeKey)
+            recomputeDerivedState()
+        }
+    }
+    @Published var showSweepSheet = false
     @Published var hideScrubbed = false
     @Published var thumbnailSize: Double = 320
     @Published var showPreviewPane = false
@@ -202,6 +220,7 @@ final class AppModel: ObservableObject {
     private let archiveKey = "kerb.archiveRoot"
     private let customDestKey = "kerb.customDestinations"
     private let pruneDevKey = "kerb.pruneDevDirectories"
+    private let throwawayAgeKey = "kerb.throwawayAgeDays"
 
     init() {
         restorePreferences()
@@ -220,6 +239,16 @@ final class AppModel: ObservableObject {
             list.append(QueueDestination(name: name, systemImage: "folder.fill", isCustom: true))
         }
         return list
+    }
+
+    var throwawayCandidates: [ImageItem] {
+        _ = skippedRevision
+        return ThrowawayEvaluator.candidates(
+            in: items,
+            skippedPaths: skipStore.allPaths(),
+            olderThan: throwawayAgeThreshold
+        )
+        .sorted { $0.createdAt < $1.createdAt }
     }
 
     var totalSkippedInLoadedFolders: Int {
@@ -367,6 +396,7 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(customArchiveRoot?.path, forKey: archiveKey)
         UserDefaults.standard.set(customDestinations, forKey: customDestKey)
         UserDefaults.standard.set(pruneDevDirectories, forKey: pruneDevKey)
+        UserDefaults.standard.set(throwawayAgeThreshold.rawValue, forKey: throwawayAgeKey)
     }
 
     private func restorePreferences() {
@@ -385,6 +415,10 @@ final class AppModel: ObservableObject {
             pruneDevDirectories = UserDefaults.standard.bool(forKey: pruneDevKey)
         } else {
             pruneDevDirectories = true
+        }
+        if UserDefaults.standard.object(forKey: throwawayAgeKey) != nil,
+           let threshold = ThrowawayAgeThreshold(rawValue: UserDefaults.standard.integer(forKey: throwawayAgeKey)) {
+            throwawayAgeThreshold = threshold
         }
     }
 
@@ -805,21 +839,25 @@ final class AppModel: ObservableObject {
     /// Applies an OCR result in O(1). Returns true only when active filter membership changed and a refilter is needed.
     private func applyScanResult(_ result: ScanResult, for url: URL) -> Bool {
         guard let idx = itemIndexByURL[url], idx < items.count else { return false }
+        let now = Date()
+        let threshold = throwawayAgeThreshold
         let oldItem = items[idx]
         let isSkipped = skipStore.isSkippedPath(url.path)
         let wasMember = Self.matchesFilter(
             item: oldItem,
             isSkipped: isSkipped,
             filter: filter,
-            query: debouncedSearchQuery
+            query: debouncedSearchQuery,
+            throwawayThreshold: threshold,
+            now: now
         )
         let wasUnscanned = oldItem.scan == nil
 
         var counts = filterCounts
-        Self.adjustFilterCounts(&counts, for: oldItem, isSkipped: isSkipped, delta: -1)
+        Self.adjustFilterCounts(&counts, for: oldItem, isSkipped: isSkipped, throwawayThreshold: threshold, now: now, delta: -1)
         items[idx].scan = result
         let updatedItem = items[idx]
-        Self.adjustFilterCounts(&counts, for: updatedItem, isSkipped: isSkipped, delta: 1)
+        Self.adjustFilterCounts(&counts, for: updatedItem, isSkipped: isSkipped, throwawayThreshold: threshold, now: now, delta: 1)
         filterCounts = counts
         if wasUnscanned {
             scannedCount += 1
@@ -829,7 +867,9 @@ final class AppModel: ObservableObject {
             item: updatedItem,
             isSkipped: isSkipped,
             filter: filter,
-            query: debouncedSearchQuery
+            query: debouncedSearchQuery,
+            throwawayThreshold: threshold,
+            now: now
         )
         if wasMember && isMember, let fIdx = filteredIndexByURL[url], fIdx < cachedFilteredItems.count {
             cachedFilteredItems[fIdx] = updatedItem
@@ -839,6 +879,8 @@ final class AppModel: ObservableObject {
     }
 
     private func appendDiscoveredBatch(_ batch: [ImageItem]) {
+        let now = Date()
+        let threshold = throwawayAgeThreshold
         items.reserveCapacity(items.count + batch.count)
         var counts = filterCounts
         var addedScanned = 0
@@ -847,7 +889,7 @@ final class AppModel: ObservableObject {
             itemIndexByURL[item.url] = items.count
             items.append(item)
             let isSkipped = skipStore.isSkippedPath(item.url.path)
-            Self.adjustFilterCounts(&counts, for: item, isSkipped: isSkipped, delta: 1)
+            Self.adjustFilterCounts(&counts, for: item, isSkipped: isSkipped, throwawayThreshold: threshold, now: now, delta: 1)
             if item.scan != nil {
                 addedScanned += 1
             }
@@ -927,10 +969,12 @@ final class AppModel: ObservableObject {
 
     private func recomputeDerivedState() {
         _ = skippedRevision
+        let now = Date()
+        let threshold = throwawayAgeThreshold
         var counts = FilterCounts()
         for item in items {
             let isSkipped = skipStore.isSkippedPath(item.url.path)
-            Self.adjustFilterCounts(&counts, for: item, isSkipped: isSkipped, delta: 1)
+            Self.adjustFilterCounts(&counts, for: item, isSkipped: isSkipped, throwawayThreshold: threshold, now: now, delta: 1)
         }
         filterCounts = counts
         recomputeFilteredItems()
@@ -947,6 +991,8 @@ final class AppModel: ObservableObject {
         let activeFilter = filter
         let activeSort = sortOrder
         let query = debouncedSearchQuery
+        let threshold = throwawayAgeThreshold
+        let now = Date()
         let useBackground = allowBackground ?? (items.count >= Self.backgroundSortThreshold)
 
         sortTask?.cancel()
@@ -958,7 +1004,9 @@ final class AppModel: ObservableObject {
                 skippedPaths: skipStore.allPaths(),
                 filter: activeFilter,
                 sortOrder: activeSort,
-                query: query
+                query: query,
+                throwawayThreshold: threshold,
+                now: now
             )
             setFilteredItems(filtered)
             afterUpdate?()
@@ -974,7 +1022,9 @@ final class AppModel: ObservableObject {
                     skippedPaths: skippedSnapshot,
                     filter: activeFilter,
                     sortOrder: activeSort,
-                    query: query
+                    query: query,
+                    throwawayThreshold: threshold,
+                    now: now
                 )
             }.value
             guard let self,
@@ -991,6 +1041,8 @@ final class AppModel: ObservableObject {
         _ counts: inout FilterCounts,
         for item: ImageItem,
         isSkipped: Bool,
+        throwawayThreshold: ThrowawayAgeThreshold,
+        now: Date,
         delta: Int
     ) {
         if isSkipped {
@@ -998,6 +1050,12 @@ final class AppModel: ObservableObject {
             return
         }
         counts.all += delta
+        if item.isScreenCapture {
+            counts.screenshots += delta
+        }
+        if ThrowawayEvaluator.isCandidate(item, isSkipped: false, olderThan: throwawayThreshold, now: now) {
+            counts.throwaways += delta
+        }
         if let scan = item.scan {
             switch scan.bucket {
             case .receipt, .statement: counts.financial += delta
@@ -1018,13 +1076,22 @@ final class AppModel: ObservableObject {
         skippedPaths: Set<String>,
         filter: SidebarFilter,
         sortOrder: SortOrder,
-        query: String
+        query: String,
+        throwawayThreshold: ThrowawayAgeThreshold,
+        now: Date
     ) -> [ImageItem] {
         var filtered: [ImageItem] = []
         filtered.reserveCapacity(filter == .all && query.isEmpty ? items.count : min(items.count, 512))
         for item in items {
             let isSkipped = skippedPaths.contains(item.url.path)
-            if matchesFilter(item: item, isSkipped: isSkipped, filter: filter, query: query) {
+            if matchesFilter(
+                item: item,
+                isSkipped: isSkipped,
+                filter: filter,
+                query: query,
+                throwawayThreshold: throwawayThreshold,
+                now: now
+            ) {
                 filtered.append(item)
             }
         }
@@ -1036,7 +1103,9 @@ final class AppModel: ObservableObject {
         item: ImageItem,
         isSkipped: Bool,
         filter: SidebarFilter,
-        query: String
+        query: String,
+        throwawayThreshold: ThrowawayAgeThreshold,
+        now: Date
     ) -> Bool {
         if filter == .skipped {
             guard isSkipped else { return false }
@@ -1048,6 +1117,15 @@ final class AppModel: ObservableObject {
         switch filter {
         case .all, .skipped:
             break
+        case .screenshots:
+            guard item.isScreenCapture else { return false }
+        case .throwaways:
+            guard ThrowawayEvaluator.isCandidate(
+                item,
+                isSkipped: false,
+                olderThan: throwawayThreshold,
+                now: now
+            ) else { return false }
         case .financial:
             guard let b = item.scan?.bucket, b == .receipt || b == .statement else { return false }
         case .uiChat:
@@ -1212,6 +1290,30 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func sweepThrowaways(_ targets: [ImageItem]) {
+        guard !targets.isEmpty else { return }
+        let nextCandidate = nextURLAfterRemoving(targets.map(\.url))
+
+        var removed: Set<URL> = []
+        for item in targets {
+            do {
+                try organizer.moveToTrash(item.url)
+                ThumbnailCache.shared.invalidate(for: item.url)
+                removed.insert(item.url)
+            } catch {
+                lastError = "Could not trash \(item.fileName): \(error.localizedDescription)"
+            }
+        }
+        if !removed.isEmpty {
+            removeItemsLocally(removed)
+            sessionHandledCount += removed.count
+            syncUndoState()
+            activeURL = nextCandidate
+            showToast("Swept \(removed.count) throwaway screenshot(s) to Trash")
+        }
+        showSweepSheet = false
+    }
+
     func suggestedStem(for item: ImageItem) -> String {
         guard let scan = item.scan else { return item.stem }
         return SmartNamer.suggestStem(
@@ -1245,6 +1347,7 @@ final class AppModel: ObservableObject {
                     fileSize: item.fileSize,
                     modifiedAt: item.modifiedAt,
                     createdAt: item.createdAt,
+                    isScreenCapture: item.isScreenCapture,
                     scan: item.scan
                 )
                 items[idx] = updated
@@ -1430,17 +1533,20 @@ final class AppModel: ObservableObject {
             fileSize: Int64(vals.fileSize ?? 0),
             modifiedAt: modified,
             createdAt: created,
+            isScreenCapture: ScreenshotMetadata.isScreenCapture(url: std),
             scan: scanOverride
         )
 
+        let now = Date()
+        let threshold = throwawayAgeThreshold
         if let existingIdx = itemIndexByURL[std], existingIdx < items.count {
             let oldItem = items[existingIdx]
             let wasScanned = oldItem.scan != nil
             var counts = filterCounts
             let isSkipped = skipStore.isSkippedPath(std.path)
-            Self.adjustFilterCounts(&counts, for: oldItem, isSkipped: isSkipped, delta: -1)
+            Self.adjustFilterCounts(&counts, for: oldItem, isSkipped: isSkipped, throwawayThreshold: threshold, now: now, delta: -1)
             items[existingIdx] = newItem
-            Self.adjustFilterCounts(&counts, for: newItem, isSkipped: isSkipped, delta: 1)
+            Self.adjustFilterCounts(&counts, for: newItem, isSkipped: isSkipped, throwawayThreshold: threshold, now: now, delta: 1)
             filterCounts = counts
             if wasScanned && newItem.scan == nil {
                 scannedCount = max(0, scannedCount - 1)
@@ -1452,7 +1558,7 @@ final class AppModel: ObservableObject {
             items.append(newItem)
             var counts = filterCounts
             let isSkipped = skipStore.isSkippedPath(std.path)
-            Self.adjustFilterCounts(&counts, for: newItem, isSkipped: isSkipped, delta: 1)
+            Self.adjustFilterCounts(&counts, for: newItem, isSkipped: isSkipped, throwawayThreshold: threshold, now: now, delta: 1)
             filterCounts = counts
             if newItem.scan != nil {
                 scannedCount += 1
@@ -1500,6 +1606,8 @@ final class AppModel: ObservableObject {
 
     private func removeItemsLocally(_ urls: Set<URL>) {
         guard !urls.isEmpty else { return }
+        let now = Date()
+        let threshold = throwawayAgeThreshold
         var counts = filterCounts
         for url in urls {
             pendingScanBuffer.removeValue(forKey: url)
@@ -1507,7 +1615,7 @@ final class AppModel: ObservableObject {
             selection.remove(url)
             if let idx = itemIndexByURL[url], idx < items.count {
                 let isSkipped = skipStore.isSkippedPath(url.path)
-                Self.adjustFilterCounts(&counts, for: items[idx], isSkipped: isSkipped, delta: -1)
+                Self.adjustFilterCounts(&counts, for: items[idx], isSkipped: isSkipped, throwawayThreshold: threshold, now: now, delta: -1)
             }
         }
 
@@ -1516,6 +1624,7 @@ final class AppModel: ObservableObject {
         var newIndexMap: [URL: Int] = [:]
         newIndexMap.reserveCapacity(max(0, items.count - urls.count))
         var newScannedCount = 0
+        var newThrowawayCount = 0
 
         for item in items {
             if urls.contains(item.url) {
@@ -1526,10 +1635,15 @@ final class AppModel: ObservableObject {
             if item.scan != nil {
                 newScannedCount += 1
             }
+            let isSkipped = skipStore.isSkippedPath(item.url.path)
+            if ThrowawayEvaluator.isCandidate(item, isSkipped: isSkipped, olderThan: threshold, now: now) {
+                newThrowawayCount += 1
+            }
         }
 
         items = kept
         itemIndexByURL = newIndexMap
+        counts.throwaways = newThrowawayCount
         filterCounts = counts
         scannedCount = newScannedCount
         scanTotal = kept.count

@@ -130,6 +130,7 @@ public struct ImageItem: Identifiable, Hashable, Sendable {
     public let fileSize: Int64
     public let modifiedAt: Date
     public let createdAt: Date
+    public let isScreenCapture: Bool
     public var scan: ScanResult?
 
     public init(
@@ -138,6 +139,7 @@ public struct ImageItem: Identifiable, Hashable, Sendable {
         fileSize: Int64,
         modifiedAt: Date,
         createdAt: Date,
+        isScreenCapture: Bool = false,
         scan: ScanResult? = nil
     ) {
         self.id = url
@@ -146,6 +148,7 @@ public struct ImageItem: Identifiable, Hashable, Sendable {
         self.fileSize = fileSize
         self.modifiedAt = modifiedAt
         self.createdAt = createdAt
+        self.isScreenCapture = isScreenCapture
         self.scan = scan
     }
 
@@ -154,11 +157,68 @@ public struct ImageItem: Identifiable, Hashable, Sendable {
     public var isScrubbedOutput: Bool { stem.hasSuffix(".scrubbed") }
 
     public static func == (lhs: ImageItem, rhs: ImageItem) -> Bool {
-        lhs.url == rhs.url && lhs.fileSize == rhs.fileSize && lhs.modifiedAt == rhs.modifiedAt && lhs.scan == rhs.scan
+        lhs.url == rhs.url
+            && lhs.fileSize == rhs.fileSize
+            && lhs.modifiedAt == rhs.modifiedAt
+            && lhs.isScreenCapture == rhs.isScreenCapture
+            && lhs.scan == rhs.scan
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(url)
+    }
+}
+
+public enum ThrowawayAgeThreshold: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case oneDay = 1
+    case threeDays = 3
+    case sevenDays = 7
+    case fourteenDays = 14
+    case thirtyDays = 30
+
+    public var id: Int { rawValue }
+
+    public var timeInterval: TimeInterval {
+        TimeInterval(rawValue) * 86_400
+    }
+
+    public var label: String {
+        rawValue == 1 ? "1 day" : "\(rawValue) days"
+    }
+}
+
+/// Pure, conservative rules for identifying disposable screenshots inside mixed folders like `~/Downloads`.
+public enum ThrowawayEvaluator {
+    public static func isCandidate(
+        _ item: ImageItem,
+        isSkipped: Bool,
+        olderThan threshold: ThrowawayAgeThreshold,
+        now: Date = Date()
+    ) -> Bool {
+        guard !isSkipped,
+              !item.isScrubbedOutput,
+              item.isScreenCapture,
+              item.scan?.bucket == .uiChat else {
+            return false
+        }
+        let cutoff = now.addingTimeInterval(-threshold.timeInterval)
+        return item.createdAt <= cutoff && item.modifiedAt <= cutoff
+    }
+
+    public static func candidates(
+        in items: [ImageItem],
+        skippedPaths: Set<String>,
+        olderThan threshold: ThrowawayAgeThreshold,
+        now: Date = Date()
+    ) -> [ImageItem] {
+        items.filter { item in
+            isCandidate(
+                item,
+                isSkipped: skippedPaths.contains(item.url.path),
+                olderThan: threshold,
+                now: now
+            )
+        }
     }
 }
 
