@@ -328,6 +328,81 @@ final class KerbCoreTests: XCTestCase {
         XCTAssertEqual(result.pixelHeight, 32)
     }
 
+    func testScanCacheJournalsLargeCachesAndCompactsOnFlush() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kerb-journal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let cacheURL = tmp.appendingPathComponent("scan-cache.json")
+        let journalURL = cacheURL.appendingPathExtension("journal")
+        let modified = Date(timeIntervalSince1970: 1_766_000_000)
+        let sample = ScanResult(bucket: .image, piiCounts: [:], ocrText: "ok", pixelWidth: 100, pixelHeight: 100)
+
+        let cache = ScanCache(fileURL: cacheURL)
+        for i in 0..<505 {
+            let url = tmp.appendingPathComponent("img-\(i).png")
+            await cache.store(url: url, fileSize: Int64(i), modifiedAt: modified, result: sample)
+        }
+        await cache.flushIfNeeded(threshold: 100)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journalURL.path), "Large caches should append to journal")
+
+        // Remove one entry and append again before reloading.
+        let removedURL = tmp.appendingPathComponent("img-0.png")
+        await cache.remove(url: removedURL)
+        await cache.flushIfNeeded(threshold: 1)
+
+        let reloaded = ScanCache(fileURL: cacheURL)
+        let removedHit = await reloaded.lookup(url: removedURL, fileSize: 0, modifiedAt: modified)
+        let keptHit = await reloaded.lookup(url: tmp.appendingPathComponent("img-504.png"), fileSize: 504, modifiedAt: modified)
+        XCTAssertNil(removedHit)
+        XCTAssertEqual(keptHit?.bucket, .image)
+
+        // Explicit flush compacts into main JSON and removes journal.
+        let extraURL = tmp.appendingPathComponent("img-extra.png")
+        await reloaded.store(url: extraURL, fileSize: 999, modifiedAt: modified, result: sample)
+        await reloaded.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journalURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+    }
+
+    func testThumbnailCacheAsyncLoadAndCostLimit() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kerb-thumb-async-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let urls = (0..<6).map { tmp.appendingPathComponent("t-\($0).png") }
+        for url in urls {
+            try writeSolidPNG(width: 256, height: 256, to: url)
+        }
+
+        let cache = ThumbnailCache(countLimit: 100, totalCostLimit: 512 * 1024)
+        await withTaskGroup(of: Bool.self) { group in
+            for url in urls {
+                group.addTask {
+                    await cache.loadThumbnail(for: url, maxPixelSize: 256) != nil
+                }
+            }
+            for await loaded in group {
+                XCTAssertTrue(loaded)
+            }
+        }
+    }
+
+    func testSkipStoreFastPathLookup() {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kerb-skip-fast-\(UUID().uuidString)", isDirectory: true)
+        let storeURL = tmp.appendingPathComponent("skipped.json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let url = tmp.appendingPathComponent("shot.png").standardizedFileURL
+        let store = SkipStore(fileURL: storeURL)
+        XCTAssertFalse(store.isSkippedPath(url.path))
+        store.skip(url)
+        XCTAssertTrue(store.isSkippedPath(url.path))
+    }
+
     private func writeSolidPNG(width: Int, height: Int, to url: URL) throws {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let ctx = try XCTUnwrap(CGContext(

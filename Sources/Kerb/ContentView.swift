@@ -395,7 +395,7 @@ struct ContentView: View {
             HStack(spacing: 10) {
                 Image(systemName: "bolt.shield")
                     .foregroundStyle(.secondary)
-                Text("Large folder (\(model.scanTotal.formatted()) images) — OCR runs on demand as you view items so browsing stays fast.")
+                Text("OCR runs on demand for the current image and next \(AppModel.queueOCRLookahead) — no background indexing.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -786,8 +786,20 @@ struct ActionQueueView: View {
             model.requestOnDemandOCR(for: model.queuePrefetchURLs(around: item.url), urgent: true)
             let url = item.url
             fullImage = await Task.detached(priority: .userInitiated) {
-                try? PIIScrubber.loadCleanImage(url: url)
+                try? PIIScrubber.loadCleanImage(url: url, maxPixelSize: 2560)
             }.value
+        }
+        .onChange(of: actualSize) { _, isActual in
+            guard isActual else { return }
+            let url = item.url
+            Task {
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    try? PIIScrubber.loadCleanImage(url: url, maxPixelSize: nil)
+                }.value
+                if item.url == url, actualSize, let decoded {
+                    fullImage = decoded
+                }
+            }
         }
         .onChange(of: item.scan) { _, _ in
             if !isRenameFocused {
@@ -1247,8 +1259,20 @@ struct InlinePreviewPane: View {
             model.requestOnDemandOCR(for: [item.url], urgent: true)
             let url = item.url
             fullImage = await Task.detached(priority: .userInitiated) {
-                try? PIIScrubber.loadCleanImage(url: url)
+                try? PIIScrubber.loadCleanImage(url: url, maxPixelSize: 2048)
             }.value
+        }
+        .onChange(of: actualSize) { _, isActual in
+            guard isActual else { return }
+            let url = item.url
+            Task {
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    try? PIIScrubber.loadCleanImage(url: url, maxPixelSize: nil)
+                }.value
+                if item.url == url, actualSize, let decoded {
+                    fullImage = decoded
+                }
+            }
         }
     }
 }
