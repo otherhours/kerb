@@ -85,6 +85,39 @@ public struct PIIDetection: Sendable {
     }
 }
 
+public struct OCRLine: Codable, Equatable, Sendable {
+    public let text: String
+    /// Normalized Vision coordinates (0...1, bottom-left origin).
+    public let minX: Double
+    public let minY: Double
+    public let maxX: Double
+    public let maxY: Double
+
+    public init(text: String, minX: Double, minY: Double, maxX: Double, maxY: Double) {
+        self.text = text
+        self.minX = (minX * 10_000).rounded() / 10_000
+        self.minY = (minY * 10_000).rounded() / 10_000
+        self.maxX = (maxX * 10_000).rounded() / 10_000
+        self.maxY = (maxY * 10_000).rounded() / 10_000
+    }
+
+    public var midY: Double { (minY + maxY) * 0.5 }
+    public var height: Double { max(0, maxY - minY) }
+    public var width: Double { max(0, maxX - minX) }
+}
+
+public struct NameSuggestion: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let stem: String
+
+    public init(label: String, stem: String) {
+        self.id = "\(label)::\(stem)"
+        self.label = label
+        self.stem = stem
+    }
+}
+
 public struct ScanResult: Codable, Equatable, Sendable {
     public var bucket: ImageBucket
     public var piiCounts: [String: Int]
@@ -92,6 +125,8 @@ public struct ScanResult: Codable, Equatable, Sendable {
     public var pixelWidth: Int
     public var pixelHeight: Int
     public var scannedAt: Date
+    public var ocrLines: [OCRLine]?
+    public var imageLabels: [String]?
 
     public init(
         bucket: ImageBucket,
@@ -99,7 +134,9 @@ public struct ScanResult: Codable, Equatable, Sendable {
         ocrText: String,
         pixelWidth: Int,
         pixelHeight: Int,
-        scannedAt: Date = Date()
+        scannedAt: Date = Date(),
+        ocrLines: [OCRLine]? = nil,
+        imageLabels: [String]? = nil
     ) {
         self.bucket = bucket
         self.piiCounts = piiCounts
@@ -107,6 +144,8 @@ public struct ScanResult: Codable, Equatable, Sendable {
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.scannedAt = scannedAt
+        self.ocrLines = ocrLines
+        self.imageLabels = imageLabels
     }
 
     public var totalPIICount: Int {

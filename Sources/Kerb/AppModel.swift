@@ -1320,8 +1320,46 @@ final class AppModel: ObservableObject {
             ocrText: scan.ocrText,
             bucket: scan.bucket,
             originalFileName: item.fileName,
-            fallbackDate: item.createdAt
+            fallbackDate: item.createdAt,
+            ocrLines: scan.ocrLines,
+            imageLabels: scan.imageLabels
         )
+    }
+
+    func nameSuggestions(for item: ImageItem) -> [NameSuggestion] {
+        guard let scan = item.scan else { return [] }
+        return SmartNamer.suggestStems(
+            ocrText: scan.ocrText,
+            bucket: scan.bucket,
+            originalFileName: item.fileName,
+            fallbackDate: item.createdAt,
+            ocrLines: scan.ocrLines,
+            imageLabels: scan.imageLabels
+        )
+    }
+
+    var isOnDeviceAIAvailable: Bool {
+        OnDeviceNamer.isAvailable
+    }
+
+    func generateOnDeviceAIStem(for item: ImageItem) async -> String? {
+        guard let scan = item.scan else { return nil }
+        do {
+            let suggestion = try await OnDeviceNamer.suggestStem(
+                ocrText: scan.ocrText,
+                bucket: scan.bucket,
+                originalFileName: item.fileName,
+                fallbackDate: item.createdAt,
+                imageLabels: scan.imageLabels
+            )
+            if suggestion == nil {
+                showToast("On-device model unavailable on this Mac")
+            }
+            return suggestion
+        } catch {
+            lastError = "On-device naming failed: \(error.localizedDescription)"
+            return nil
+        }
     }
 
     func renameItem(_ item: ImageItem, toStem newStem: String) {

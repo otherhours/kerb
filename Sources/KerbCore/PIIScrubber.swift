@@ -226,6 +226,15 @@ public enum PIIScrubber {
         in image: CGImage,
         options: ScrubOptions = ScrubOptions()
     ) throws -> (detections: [PIIDetection], lines: [String]) {
+        let (detections, ocrLines) = try detectPIIWithLayout(in: image, options: options)
+        return (detections, ocrLines.map(\.text))
+    }
+
+    /// Runs Vision OCR once, returning both PII detections and reading-order lines with normalized bounding boxes.
+    public static func detectPIIWithLayout(
+        in image: CGImage,
+        options: ScrubOptions = ScrubOptions()
+    ) throws -> (detections: [PIIDetection], ocrLines: [OCRLine]) {
         let w = CGFloat(image.width)
         let h = CGFloat(image.height)
         let rules = buildRegexRules(options: options)
@@ -242,13 +251,23 @@ public enum PIIScrubber {
         }
 
         var detections: [PIIDetection] = []
-        var lines: [String] = []
+        var ocrLines: [OCRLine] = []
+        ocrLines.reserveCapacity(observations.count)
         let tagger = NLTagger(tagSchemes: [.nameType])
 
         for obs in observations {
             guard let candidate = obs.topCandidates(1).first else { continue }
             let line = candidate.string
-            lines.append(line)
+            let box = obs.boundingBox
+            ocrLines.append(
+                OCRLine(
+                    text: line,
+                    minX: Double(box.minX),
+                    minY: Double(box.minY),
+                    maxX: Double(box.maxX),
+                    maxY: Double(box.maxY)
+                )
+            )
 
             func addBox(entity: String, range: Range<String.Index>) {
                 let rect: CGRect
@@ -317,7 +336,97 @@ public enum PIIScrubber {
             }
         }
 
-        return (detections, lines)
+        return (detections, sortLinesInReadingOrder(ocrLines))
+    }
+
+    /// Sorts Vision OCR lines top-to-bottom into horizontal row bands, then left-to-right within each band.
+    public static func sortLinesInReadingOrder(_ lines: [OCRLine]) -> [OCRLine] {
+        guard lines.count > 1 else { return lines }
+        // Vision coordinates use bottom-left origin, so higher midY means higher on screen.
+        let byTop = lines.sorted {
+            if abs($0.midY - $1.midY) > 0.0001 {
+                return $0.midY > $1.midY
+            }
+            return $0.minX < $1.minX
+        }
+
+        var rows: [[OCRLine]] = []
+        var rowMidYs: [Double] = []
+        var rowHeights: [Double] = []
+
+        for line in byTop {
+            let lineH = max(line.height, 0.012)
+            var placed = false
+            for idx in rows.indices.reversed() {
+                let refY = rowMidYs[idx]
+                let refH = rowHeights[idx]
+                let tolerance = max(min(lineH, refH) * 0.6, 0.01)
+                if abs(line.midY - refY) <= tolerance {
+                    rows[idx].append(line)
+                    let count = Double(rows[idx].count)
+                    rowMidYs[idx] = ((refY * (count - 1)) + line.midY) / count
+                    rowHeights[idx] = max(refH, lineH)
+                    placed = true
+                    break
+                }
+                if refY - line.midY > 0.12 {
+                    break
+                }
+            }
+            if !placed {
+                rows.append([line])
+                rowMidYs.append(line.midY)
+                rowHeights.append(lineH)
+            }
+        }
+
+        let orderedRows = rows.enumerated().sorted { rowMidYs[$0.offset] > rowMidYs[$1.offset] }.map(\.element)
+        return orderedRows.flatMap { row in
+            row.sorted { $0.minX < $1.minX }
+        }
+    }
+
+    private static let genericImageLabels: Set<String> = [
+        "material", "structure", "object", "other", "pattern", "color", "texture",
+        "adult", "people", "person", "screenshot", "text", "font", "sign",
+        "graphic", "graphics", "design", "illustration", "art", "image", "photo",
+        "indoor", "outdoor", "inside", "outside", "room", "background", "wall",
+        "floor", "surface", "close_up", "closeup", "nature", "natural", "scene",
+        "light", "shadow", "dark", "bright", "black", "white", "blue", "red",
+        "green", "yellow", "gray", "grey", "brown", "orange", "purple", "pink",
+        "paper", "electronics", "device", "technology", "consumer_electronics",
+        "furniture", "container", "product", "machine", "equipment", "tool",
+        "clothing", "apparel", "fashion", "accessory", "footwear", "handwear",
+    ]
+
+    /// Uses Apple's offline Vision image classifier to suggest scene/object labels for low-OCR photos.
+    public static func classifyImageLabels(
+        in image: CGImage,
+        maxLabels: Int = 3,
+        minConfidence: Float = 0.45
+    ) -> [String] {
+        let request = VNClassifyImageRequest()
+        let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return []
+        }
+        guard let observations = request.results else { return [] }
+
+        var labels: [String] = []
+        var seen: Set<String> = []
+        for obs in observations where obs.confidence >= minConfidence {
+            let raw = obs.identifier.lowercased()
+            if genericImageLabels.contains(raw) { continue }
+            let formatted = raw
+                .replacingOccurrences(of: "_", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard formatted.count >= 3, seen.insert(formatted).inserted else { continue }
+            labels.append(formatted.capitalized)
+            if labels.count >= maxLabels { break }
+        }
+        return labels
     }
 
     public static func detectPIIInText(
@@ -466,15 +575,24 @@ public enum PIIScrubber {
             }
 
             let clean = try loadCleanImage(url: url, maxPixelSize: ocrLimit)
-            let (detections, lines) = try detectPII(in: clean, options: options)
-            let text = lines.joined(separator: "\n")
+            let (detections, ocrLines) = try detectPIIWithLayout(in: clean, options: options)
+            let text = ocrLines.map(\.text).joined(separator: "\n")
             let bucket = ImageClassifier.classify(ocrText: text, fileName: url.lastPathComponent)
+            let imageLabels: [String]?
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).count < 20 {
+                let labels = classifyImageLabels(in: clean)
+                imageLabels = labels.isEmpty ? nil : labels
+            } else {
+                imageLabels = nil
+            }
             return ScanResult(
                 bucket: bucket,
                 piiCounts: countEntities(detections),
                 ocrText: text,
                 pixelWidth: headerSize?.width ?? clean.width,
-                pixelHeight: headerSize?.height ?? clean.height
+                pixelHeight: headerSize?.height ?? clean.height,
+                ocrLines: ocrLines.isEmpty ? nil : ocrLines,
+                imageLabels: imageLabels
             )
         }
     }

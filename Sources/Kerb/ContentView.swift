@@ -816,6 +816,7 @@ struct ActionQueueView: View {
     @State private var showAddAction = false
     @State private var newActionName = ""
     @State private var draftStem = ""
+    @State private var isGeneratingAIName = false
     @FocusState private var isFocused: Bool
     @FocusState private var isRenameFocused: Bool
 
@@ -874,6 +875,7 @@ struct ActionQueueView: View {
         }
         .task(id: item.url) {
             actualSize = false
+            isGeneratingAIName = false
             draftStem = model.suggestedStem(for: item)
             if !showAddAction && !isRenameFocused { isFocused = true }
             model.requestOnDemandOCR(for: model.queuePrefetchURLs(around: item.url), urgent: true)
@@ -1127,8 +1129,11 @@ struct ActionQueueView: View {
                 Divider()
 
                 if let scan = item.scan {
+                    let suggestions = model.nameSuggestions(for: item)
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Suggested Name (OCR)")
+                        Text(scan.imageLabels?.isEmpty == false && scan.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).count < 20
+                             ? "Suggested Name (Scene)"
+                             : "Suggested Name (OCR)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         TextField("Filename", text: $draftStem)
@@ -1140,7 +1145,31 @@ struct ActionQueueView: View {
                                 isRenameFocused = false
                                 isFocused = true
                             }
-                        HStack {
+                        if suggestions.count > 1 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 4) {
+                                    ForEach(suggestions) { suggestion in
+                                        Button {
+                                            draftStem = suggestion.stem
+                                        } label: {
+                                            Text(suggestion.label)
+                                                .font(.caption2.weight(.medium))
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(
+                                                    Capsule()
+                                                        .fill(draftStem == suggestion.stem
+                                                              ? Color.accentColor.opacity(0.2)
+                                                              : Color.secondary.opacity(0.12))
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(suggestion.stem)
+                                    }
+                                }
+                            }
+                        }
+                        HStack(spacing: 6) {
                             Button("Rename") {
                                 model.renameItem(item, toStem: draftStem)
                                 isRenameFocused = false
@@ -1148,6 +1177,30 @@ struct ActionQueueView: View {
                             }
                             .controlSize(.small)
                             .disabled(draftStem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftStem == item.stem)
+
+                            if model.isOnDeviceAIAvailable {
+                                Button {
+                                    guard !isGeneratingAIName else { return }
+                                    let target = item
+                                    isGeneratingAIName = true
+                                    Task {
+                                        let generated = await model.generateOnDeviceAIStem(for: target)
+                                        if item.url == target.url, let generated {
+                                            draftStem = generated
+                                        }
+                                        isGeneratingAIName = false
+                                    }
+                                } label: {
+                                    if isGeneratingAIName {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Label("AI", systemImage: "sparkles")
+                                    }
+                                }
+                                .controlSize(.small)
+                                .disabled(isGeneratingAIName)
+                                .help("Suggest name with Apple's on-device model (100% offline)")
+                            }
 
                             Button("Reset") {
                                 draftStem = model.suggestedStem(for: item)
