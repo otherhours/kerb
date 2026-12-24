@@ -504,6 +504,200 @@ final class KerbCoreTests: XCTestCase {
         XCTAssertFalse(ThrowawayEvaluator.isCandidate(staleUIChat, isSkipped: false, olderThan: .sevenDays, now: now))
     }
 
+    func testImageClassifierWordBoundariesAvoidFalsePositives() {
+        let prose = "In April, we reviewed syntax rules across multiple chapters and discussed best practices for writing clean notes."
+        XCTAssertEqual(ImageClassifier.classify(ocrText: prose, fileName: "notes.png"), .image)
+
+        let shellSnippet = "echo $1 $2 && ls -la"
+        XCTAssertEqual(ImageClassifier.classify(ocrText: shellSnippet, fileName: "term.png"), .image)
+    }
+
+    func testSmartNamerSkipsSubtotalPaymentRailsAndPreservesAmountOnTruncation() {
+        let receiptOCR = """
+        Visa ending in 4242
+        Acme Super Extraordinarily Long Specialty Coffee Roasters Marketplace Ltd
+        Subtotal: $10.00
+        Sales Tax: $0.82
+        Total: $10.82
+        """
+        let stem = SmartNamer.suggestStem(
+            ocrText: receiptOCR,
+            bucket: .receipt,
+            originalFileName: "shot.scrubbed.png",
+            fallbackDate: Date(timeIntervalSince1970: 1_766_145_600)
+        )
+        XCTAssertFalse(stem.contains("Visa"))
+        XCTAssertTrue(stem.contains("Receipt"))
+        XCTAssertTrue(stem.contains("$10.82"))
+        XCTAssertFalse(stem.contains("$10.00"))
+        XCTAssertTrue(stem.hasSuffix(".scrubbed"))
+        let withoutSuffix = stem.replacingOccurrences(of: ".scrubbed", with: "")
+        XCTAssertLessThanOrEqual(withoutSuffix.count, 72)
+
+        let fallbackLimit = """
+        Chase Bank
+        Credit Limit: $15,000.00
+        You saved $250.00 this year
+        Balance Due: €42.50
+        """
+        let eurStem = SmartNamer.suggestStem(
+            ocrText: fallbackLimit,
+            bucket: .statement,
+            originalFileName: "stmt.png",
+            fallbackDate: Date(timeIntervalSince1970: 1_766_145_600)
+        )
+        XCTAssertTrue(eurStem.contains("€42.50"))
+        XCTAssertFalse(eurStem.contains("15,000"))
+
+        let refundOCR = """
+        Target
+        Order Total: ($19.99)
+        """
+        let refundStem = SmartNamer.suggestStem(
+            ocrText: refundOCR,
+            bucket: .receipt,
+            originalFileName: "refund.png",
+            fallbackDate: Date(timeIntervalSince1970: 1_766_145_600)
+        )
+        XCTAssertTrue(refundStem.contains("-$19.99"))
+
+        let wholeDollarOCR = """
+        Parking Garage
+        Total Paid: $25
+        """
+        let wholeStem = SmartNamer.suggestStem(
+            ocrText: wholeDollarOCR,
+            bucket: .receipt,
+            originalFileName: "parking.png",
+            fallbackDate: Date(timeIntervalSince1970: 1_766_145_600)
+        )
+        XCTAssertTrue(wholeStem.contains("$25"))
+    }
+
+    func testSmartNamerDatePriorityValidationAndFormats() {
+        let receiptOCR = """
+        Date: 02/31/2026
+        Expiration Date: 05/12/2030
+        Payment Date: 13 Dec 2026
+        Trader Joe's
+        Total: $64.20
+        """
+        let stem = SmartNamer.suggestStem(
+            ocrText: receiptOCR,
+            bucket: .receipt,
+            originalFileName: "groceries.png",
+            fallbackDate: Date(timeIntervalSince1970: 0)
+        )
+        XCTAssertTrue(stem.hasPrefix("2026-12-13 "), "Got \(stem)")
+
+        let apostropheOCR = """
+        Bakery
+        Order Date: Dec 5, '26
+        Total: $8.50
+        """
+        let apostropheStem = SmartNamer.suggestStem(
+            ocrText: apostropheOCR,
+            bucket: .receipt,
+            originalFileName: "bakery.png",
+            fallbackDate: Date(timeIntervalSince1970: 0)
+        )
+        XCTAssertTrue(apostropheStem.hasPrefix("2026-12-05 "), "Got \(apostropheStem)")
+
+        let statementOCR = """
+        Capital One
+        Billing Period: Nov 1 - Nov 30, 2026
+        New Balance: $312.40
+        """
+        let stmtStem = SmartNamer.suggestStem(
+            ocrText: statementOCR,
+            bucket: .statement,
+            originalFileName: "statement.png",
+            fallbackDate: Date(timeIntervalSince1970: 0)
+        )
+        XCTAssertTrue(stmtStem.hasPrefix("2026-11-30 "), "Got \(stmtStem)")
+        XCTAssertTrue(stmtStem.contains("Statement"))
+        XCTAssertTrue(stmtStem.contains("$312.40"))
+    }
+
+    func testSmartNamerUsesLayoutRowPairingAndTallestHeading() {
+        let rawLines = [
+            OCRLine(text: "$89.10", minX: 0.72, minY: 0.50, maxX: 0.90, maxY: 0.53),
+            OCRLine(text: "tabs | settings | help", minX: 0.05, minY: 0.94, maxX: 0.50, maxY: 0.96),
+            OCRLine(text: "Total", minX: 0.08, minY: 0.50, maxX: 0.22, maxY: 0.53),
+            OCRLine(text: "Blue Bottle Coffee", minX: 0.10, minY: 0.80, maxX: 0.65, maxY: 0.87),
+            OCRLine(text: "Subtotal", minX: 0.08, minY: 0.58, maxX: 0.26, maxY: 0.61),
+            OCRLine(text: "$80.00", minX: 0.72, minY: 0.58, maxX: 0.90, maxY: 0.61),
+        ]
+        let sorted = PIIScrubber.sortLinesInReadingOrder(rawLines)
+        XCTAssertEqual(sorted.map(\.text), [
+            "tabs | settings | help",
+            "Blue Bottle Coffee",
+            "Subtotal",
+            "$80.00",
+            "Total",
+            "$89.10",
+        ])
+
+        let suggestions = SmartNamer.suggestStems(
+            ocrText: sorted.map(\.text).joined(separator: "\n"),
+            bucket: .receipt,
+            originalFileName: "coffee.png",
+            fallbackDate: Date(timeIntervalSince1970: 1_766_145_600),
+            ocrLines: sorted
+        )
+        XCTAssertFalse(suggestions.isEmpty)
+        XCTAssertTrue(suggestions[0].stem.contains("$89.10"), "Got \(suggestions)")
+        XCTAssertTrue(suggestions.contains { $0.stem.contains("Blue Bottle Coffee") }, "Got \(suggestions)")
+    }
+
+    func testSmartNamerDomainErrorSceneAndNormalization() {
+        let uiOCR = """
+        https://www.github.com/otherhours/kerb
+        Build failed
+        TypeError: Cannot read properties of undefined
+        """
+        let uiSuggestions = SmartNamer.suggestStems(
+            ocrText: uiOCR,
+            bucket: .uiChat,
+            originalFileName: "err.png",
+            fallbackDate: Date(timeIntervalSince1970: 1_766_145_600)
+        )
+        XCTAssertTrue(uiSuggestions.contains { $0.label == "Error" && $0.stem.contains("TypeError") }, "Got \(uiSuggestions)")
+        XCTAssertTrue(uiSuggestions.contains { $0.label == "Domain" && $0.stem.contains("Github") }, "Got \(uiSuggestions)")
+
+        let sceneSuggestions = SmartNamer.suggestStems(
+            ocrText: "",
+            bucket: .image,
+            originalFileName: "IMG_4821.png",
+            fallbackDate: Date(timeIntervalSince1970: 1_766_145_600),
+            imageLabels: ["Whiteboard", "Diagram"]
+        )
+        XCTAssertEqual(sceneSuggestions.first?.label, "Scene")
+        XCTAssertTrue(sceneSuggestions.first?.stem.contains("Whiteboard") == true)
+
+        XCTAssertEqual(
+            SmartNamer.normalizeSuggestedStem("`\"2026-12-13 Costco Receipt $54.12.png\"`\nExtra text", preserveScrubbed: true),
+            "2026-12-13 Costco Receipt $54.12.scrubbed"
+        )
+    }
+
+    func testScanResultDecodesLegacyCacheWithoutLayoutOrLabels() throws {
+        let legacyJSON = """
+        {
+          "bucket": "receipt",
+          "piiCounts": {"EMAIL": 1},
+          "ocrText": "Total $10.00",
+          "pixelWidth": 800,
+          "pixelHeight": 600,
+          "scannedAt": 1766000000
+        }
+        """
+        let decoded = try JSONDecoder().decode(ScanResult.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.bucket, .receipt)
+        XCTAssertNil(decoded.ocrLines)
+        XCTAssertNil(decoded.imageLabels)
+    }
+
     private func writeSolidPNG(width: Int, height: Int, to url: URL) throws {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let ctx = try XCTUnwrap(CGContext(

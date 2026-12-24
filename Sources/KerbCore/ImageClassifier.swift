@@ -79,6 +79,33 @@ public enum ImageClassifier {
         ("const ", 1),
     ]
 
+    private static let statementMatchers: [(NSRegularExpression, Int)] = compileMatchers(statementKeywords)
+    private static let receiptMatchers: [(NSRegularExpression, Int)] = compileMatchers(receiptKeywords)
+    private static let uiChatMatchers: [(NSRegularExpression, Int)] = compileMatchers(uiChatKeywords)
+
+    private static func compileMatchers(_ items: [(String, Int)]) -> [(NSRegularExpression, Int)] {
+        items.compactMap { keyword, weight in
+            let trimmed = keyword.trimmingCharacters(in: .whitespaces)
+            let escaped = NSRegularExpression.escapedPattern(for: trimmed)
+            let needsLeadingBoundary = trimmed.first.map { $0.isLetter || $0.isNumber } ?? false
+            let needsTrailingBoundary = !keyword.hasSuffix(" ") && (trimmed.last.map { $0.isLetter || $0.isNumber } ?? false)
+            let prefix = needsLeadingBoundary ? #"\b"# : ""
+            let suffix = keyword.hasSuffix(" ") ? #"\s+"# : (needsTrailingBoundary ? #"\b"# : "")
+            guard let regex = try? NSRegularExpression(pattern: "(?i)\(prefix)\(escaped)\(suffix)") else {
+                return nil
+            }
+            return (regex, weight)
+        }
+    }
+
+    private static func score(_ text: String, range: NSRange, matchers: [(NSRegularExpression, Int)]) -> Int {
+        var total = 0
+        for (regex, weight) in matchers where regex.firstMatch(in: text, range: range) != nil {
+            total += weight
+        }
+        return total
+    }
+
     public static func classify(ocrText: String, fileName: String = "") -> ImageBucket {
         let trimmed = ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
@@ -88,22 +115,13 @@ public enum ImageClassifier {
             return .image
         }
 
-        var statementScore = 0
-        var receiptScore = 0
-        var uiScore = 0
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        var statementScore = score(trimmed, range: range, matchers: statementMatchers)
+        var receiptScore = score(trimmed, range: range, matchers: receiptMatchers)
+        var uiScore = score(trimmed, range: range, matchers: uiChatMatchers)
 
-        for (kw, weight) in statementKeywords where lower.contains(kw) {
-            statementScore += weight
-        }
-        for (kw, weight) in receiptKeywords where lower.contains(kw) {
-            receiptScore += weight
-        }
-        for (kw, weight) in uiChatKeywords where lower.contains(kw) {
-            uiScore += weight
-        }
-
-        // Currency amounts strongly support receipt/statement classification.
-        if lower.range(of: #"\$\s*\d{1,5}(?:,\d{3})*\.\d{2}"#, options: .regularExpression) != nil {
+        // Currency amounts strongly support receipt/statement classification (require cents, comma grouping, or ISO code to avoid $0/$1 in shell/code).
+        if lower.range(of: #"(?:[$€£]\s*(?:\d{1,6}(?:,\d{3})*\.\d{2}|\d{1,3}(?:,\d{3})+)|\b\d{1,6}(?:,\d{3})*\.\d{2}\s*(?:usd|cad|eur|gbp)\b)"#, options: .regularExpression) != nil {
             receiptScore += 2
             statementScore += 1
         }
