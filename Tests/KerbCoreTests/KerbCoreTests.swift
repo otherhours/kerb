@@ -403,6 +403,107 @@ final class KerbCoreTests: XCTestCase {
         XCTAssertTrue(store.isSkippedPath(url.path))
     }
 
+    func testScreenshotMetadataReadsAndWritesStrictPlistBoolean() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kerb-meta-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let shotURL = tmp.appendingPathComponent("shot.png")
+        let photoURL = tmp.appendingPathComponent("photo.png")
+        try Data("png".utf8).write(to: shotURL)
+        try Data("png".utf8).write(to: photoURL)
+
+        XCTAssertFalse(ScreenshotMetadata.isScreenCapture(url: shotURL))
+        try ScreenshotMetadata.setScreenCapture(true, on: shotURL)
+        XCTAssertTrue(ScreenshotMetadata.isScreenCapture(url: shotURL))
+
+        try ScreenshotMetadata.setScreenCapture(false, on: photoURL)
+        XCTAssertFalse(ScreenshotMetadata.isScreenCapture(url: photoURL))
+
+        // Verify FileOrganizer carries the metadata into discovered ImageItem records.
+        let enumerated = FileOrganizer.enumerateImages(in: [tmp], includeSubfolders: false, hideScrubbed: false)
+        let byName = Dictionary(uniqueKeysWithValues: enumerated.map { ($0.fileName, $0) })
+        XCTAssertEqual(byName["shot.png"]?.isScreenCapture, true)
+        XCTAssertEqual(byName["photo.png"]?.isScreenCapture, false)
+
+        // Strict plist boolean parsing rejects integer 1 and corrupt payloads.
+        let intPlist = try PropertyListSerialization.data(fromPropertyList: 1, format: .binary, options: 0)
+        XCTAssertFalse(ScreenshotMetadata.parsePlistBoolean(intPlist))
+        XCTAssertFalse(ScreenshotMetadata.parsePlistBoolean(Data("not-a-plist".utf8)))
+        XCTAssertFalse(ScreenshotMetadata.parsePlistBoolean(Data()))
+    }
+
+    func testThrowawayEvaluatorOnlySelectsStaleUIChatScreenshots() {
+        let root = URL(fileURLWithPath: "/tmp/downloads")
+        let now = Date(timeIntervalSince1970: 1_766_500_000)
+        let old = now.addingTimeInterval(-ThrowawayAgeThreshold.threeDays.timeInterval - 60)
+        let exactCutoff = now.addingTimeInterval(-ThrowawayAgeThreshold.threeDays.timeInterval)
+        let recent = now.addingTimeInterval(-3600)
+
+        func makeScan(_ bucket: ImageBucket) -> ScanResult {
+            ScanResult(bucket: bucket, piiCounts: [:], ocrText: "sample", pixelWidth: 800, pixelHeight: 600)
+        }
+
+        func makeItem(
+            _ name: String,
+            created: Date,
+            modified: Date? = nil,
+            isScreenshot: Bool = true,
+            bucket: ImageBucket? = .uiChat
+        ) -> ImageItem {
+            ImageItem(
+                url: root.appendingPathComponent(name),
+                sourceRoot: root,
+                fileSize: 1024,
+                modifiedAt: modified ?? created,
+                createdAt: created,
+                isScreenCapture: isScreenshot,
+                scan: bucket.map(makeScan)
+            )
+        }
+
+        let staleUIChat = makeItem("stale-ui.png", created: old)
+        let boundaryUIChat = makeItem("boundary-ui.png", created: exactCutoff)
+        let downloadedUIChat = makeItem("download-ui.png", created: old, isScreenshot: false)
+        let receiptShot = makeItem("receipt.png", created: old, bucket: .receipt)
+        let statementShot = makeItem("statement.png", created: old, bucket: .statement)
+        let docShot = makeItem("doc.png", created: old, bucket: .document)
+        let imageShot = makeItem("photo.png", created: old, bucket: .image)
+        let unscannedShot = makeItem("unscanned.png", created: old, bucket: nil)
+        let recentShot = makeItem("recent.png", created: recent)
+        let editedShot = makeItem("edited.png", created: old, modified: recent)
+        let scrubbedShot = makeItem("chat.scrubbed.png", created: old)
+        let skippedShot = makeItem("skipped.png", created: old)
+
+        let all = [
+            staleUIChat,
+            boundaryUIChat,
+            downloadedUIChat,
+            receiptShot,
+            statementShot,
+            docShot,
+            imageShot,
+            unscannedShot,
+            recentShot,
+            editedShot,
+            scrubbedShot,
+            skippedShot,
+        ]
+        let skippedPaths: Set<String> = [skippedShot.url.path]
+
+        let candidates = ThrowawayEvaluator.candidates(
+            in: all,
+            skippedPaths: skippedPaths,
+            olderThan: .threeDays,
+            now: now
+        )
+        XCTAssertEqual(Set(candidates.map(\.fileName)), ["stale-ui.png", "boundary-ui.png"])
+
+        XCTAssertTrue(ThrowawayEvaluator.isCandidate(recentShot, isSkipped: false, olderThan: .threeDays, now: now.addingTimeInterval(4 * 86_400)))
+        XCTAssertFalse(ThrowawayEvaluator.isCandidate(staleUIChat, isSkipped: false, olderThan: .sevenDays, now: now))
+    }
+
     private func writeSolidPNG(width: Int, height: Int, to url: URL) throws {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let ctx = try XCTUnwrap(CGContext(

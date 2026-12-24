@@ -59,6 +59,11 @@ struct ThumbnailCellView: View {
                         Text("·")
                         Text("\(scan.pixelWidth)×\(scan.pixelHeight)")
                     }
+                    if item.isScreenCapture {
+                        Text("·")
+                        Label("Screenshot", systemImage: "camera.viewfinder")
+                            .labelStyle(.titleAndIcon)
+                    }
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
