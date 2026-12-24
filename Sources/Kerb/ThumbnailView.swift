@@ -72,10 +72,7 @@ struct ThumbnailCellView: View {
                 self.image = hit
                 return
             }
-            let url = item.url
-            let loaded = await Task.detached(priority: .userInitiated) {
-                ThumbnailCache.shared.thumbnail(for: url, maxPixelSize: maxPx)
-            }.value
+            let loaded = await ThumbnailCache.shared.loadThumbnail(for: item.url, maxPixelSize: maxPx)
             guard !Task.isCancelled else { return }
             self.image = loaded
         }

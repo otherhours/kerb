@@ -99,10 +99,13 @@ struct QueueDestination: Identifiable, Hashable {
 
 @MainActor
 final class AppModel: ObservableObject {
-    /// Folders with at least this many discovered images default to lazy, on-demand OCR.
-    static let largeFolderOCRThreshold = 500
-    private static let ocrConcurrency = 2
+    /// On-demand OCR is the default for all folders; users can still trigger a full scan explicitly.
+    nonisolated static let queueOCRLookahead = 5
+    private static let ocrConcurrency = 1
+    private static let backgroundSortThreshold = 2_000
+    private static let discoveryRefreshInterval: Duration = .milliseconds(500)
     private static let scanCommitInterval: Duration = .milliseconds(250)
+    private static let scanCacheFlushThreshold = 100
     private static let searchDebounceInterval: Duration = .milliseconds(150)
 
     @Published var folders: [URL] = []
@@ -118,7 +121,7 @@ final class AppModel: ObservableObject {
     @Published var thumbnailSize: Double = 320
     @Published var showPreviewPane = false
 
-    @Published var items: [ImageItem] = []
+    private var items: [ImageItem] = []
     @Published var viewMode: ViewMode = .queue
     @Published var filter: SidebarFilter = .all {
         didSet {
@@ -170,7 +173,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var cachedFilteredItems: [ImageItem] = []
 
     private var itemIndexByURL: [URL: Int] = [:]
-    private var normalizedSearchByURL: [URL: String] = [:]
+    private var filteredIndexByURL: [URL: Int] = [:]
     private var visibleURLSet: Set<URL> = []
 
     private let organizer = FileOrganizer()
@@ -178,8 +181,12 @@ final class AppModel: ObservableObject {
     private let cache = ScanCache()
 
     private var loadGeneration = 0
+    private var derivedRevision = 0
     private var userRequestedFullScan = false
     private var discoveryTask: Task<Void, Never>?
+    private var discoveryRefreshTask: Task<Void, Never>?
+    private var sortTask: Task<Void, Never>?
+    private var lastDiscoveryRefresh = ContinuousClock.now
     private var backgroundScanTask: Task<Void, Never>?
     private var demandWorkerTask: Task<Void, Never>?
     private var searchDebounceTask: Task<Void, Never>?
@@ -225,7 +232,11 @@ final class AppModel: ObservableObject {
 
     func isSkipped(_ item: ImageItem) -> Bool {
         _ = skippedRevision
-        return skipStore.isSkipped(item.url)
+        return skipStore.isSkippedPath(item.url.path)
+    }
+
+    func flushCache() {
+        Task { await cache.flush() }
     }
 
     func isOCRInFlight(_ url: URL) -> Bool {
@@ -391,7 +402,8 @@ final class AppModel: ObservableObject {
 
         items.removeAll()
         itemIndexByURL.removeAll()
-        normalizedSearchByURL.removeAll()
+        filteredIndexByURL.removeAll()
+        visibleURLSet.removeAll()
         pendingScanBuffer.removeAll()
         queuedDemandURLs.removeAll()
         queuedDemandSet.removeAll()
@@ -402,24 +414,26 @@ final class AppModel: ObservableObject {
         discoveredCheckedEntries = 0
         discoveredFoundImages = 0
         discoveredSkippedDirs = 0
+        filterCounts = FilterCounts()
         isScanning = false
         isScanPaused = false
         isDemandScanning = false
         isLargeFolderMode = false
-        isLazyOCRMode = false
+        isLazyOCRMode = !forceRescan
         dismissedLargeFolderBanner = false
         userRequestedFullScan = forceRescan
+        lastDiscoveryRefresh = ContinuousClock.now
 
         guard !roots.isEmpty else {
             isDiscovering = false
             selection.removeAll()
             activeURL = nil
-            recomputeDerivedState()
+            setFilteredItems([])
             return
         }
 
         isDiscovering = true
-        recomputeDerivedState()
+        setFilteredItems([])
 
         discoveryTask = Task { [weak self] in
             guard let self else { return }
@@ -451,40 +465,37 @@ final class AppModel: ObservableObject {
 
                     self.appendDiscoveredBatch(batch)
 
-                    if !forceRescan && !self.userRequestedFullScan && self.items.count >= Self.largeFolderOCRThreshold {
-                        self.isLargeFolderMode = true
-                        self.isLazyOCRMode = true
-                    }
-
-                    self.ensureValidActiveURL()
-                    if self.viewMode == .queue, let active = self.activeURL {
-                        self.requestOnDemandOCR(for: self.queuePrefetchURLs(around: active), urgent: true)
+                    if self.cachedFilteredItems.isEmpty {
+                        self.recomputeFilteredItems()
+                        self.ensureValidActiveURL()
+                        if self.viewMode == .queue, let active = self.activeURL {
+                            self.requestOnDemandOCR(for: self.queuePrefetchURLs(around: active), urgent: true)
+                        }
+                    } else {
+                        self.scheduleDiscoveryFilteredRefresh()
                     }
                 }
             }
 
             if Task.isCancelled || self.loadGeneration != generation { return }
 
+            self.discoveryRefreshTask?.cancel()
+            self.discoveryRefreshTask = nil
             self.isDiscovering = false
-            self.selection = self.selection.intersection(Set(self.itemIndexByURL.keys))
-            self.ensureValidActiveURL()
-            self.recomputeDerivedState()
-
-            guard !self.items.isEmpty else { return }
-
-            if forceRescan || self.userRequestedFullScan {
-                self.startFullBackgroundScan()
-            } else if self.items.count >= Self.largeFolderOCRThreshold {
-                self.isLargeFolderMode = true
-                self.isLazyOCRMode = true
-                if self.viewMode == .queue, let active = self.activeURL {
-                    self.requestOnDemandOCR(for: self.queuePrefetchURLs(around: active), urgent: true)
+            self.selection = self.selection.filter { self.itemIndexByURL[$0] != nil }
+            self.recomputeFilteredItems(allowBackground: self.items.count >= Self.backgroundSortThreshold, afterUpdate: { [weak self] in
+                guard let self, self.loadGeneration == generation else { return }
+                self.ensureValidActiveURL()
+                guard !self.items.isEmpty else { return }
+                if forceRescan || self.userRequestedFullScan {
+                    self.startFullBackgroundScan()
+                } else {
+                    self.isLazyOCRMode = true
+                    if self.viewMode == .queue, let active = self.activeURL {
+                        self.requestOnDemandOCR(for: self.queuePrefetchURLs(around: active), urgent: true)
+                    }
                 }
-            } else {
-                self.isLargeFolderMode = false
-                self.isLazyOCRMode = false
-                self.startFullBackgroundScan()
-            }
+            })
         }
     }
 
@@ -492,18 +503,19 @@ final class AppModel: ObservableObject {
         guard isDiscovering else { return }
         discoveryTask?.cancel()
         discoveryTask = nil
+        discoveryRefreshTask?.cancel()
+        discoveryRefreshTask = nil
         isDiscovering = false
-        selection = selection.intersection(Set(itemIndexByURL.keys))
-        ensureValidActiveURL()
-        recomputeDerivedState()
-
-        if !items.isEmpty {
-            isLazyOCRMode = true
-            if items.count >= Self.largeFolderOCRThreshold {
-                isLargeFolderMode = true
-            }
-            if viewMode == .queue, let active = activeURL {
-                requestOnDemandOCR(for: queuePrefetchURLs(around: active), urgent: true)
+        selection = selection.filter { itemIndexByURL[$0] != nil }
+        let generation = loadGeneration
+        recomputeFilteredItems(allowBackground: items.count >= Self.backgroundSortThreshold) { [weak self] in
+            guard let self, self.loadGeneration == generation else { return }
+            self.ensureValidActiveURL()
+            if !self.items.isEmpty {
+                self.isLazyOCRMode = true
+                if self.viewMode == .queue, let active = self.activeURL {
+                    self.requestOnDemandOCR(for: self.queuePrefetchURLs(around: active), urgent: true)
+                }
             }
         }
         showToast("Stopped folder scan — showing \(items.count) image(s) found so far")
@@ -596,9 +608,9 @@ final class AppModel: ObservableObject {
         recomputeFilteredItems()
     }
 
-    func queuePrefetchURLs(around url: URL, lookahead: Int = 2) -> [URL] {
+    func queuePrefetchURLs(around url: URL, lookahead: Int = AppModel.queueOCRLookahead) -> [URL] {
         var result = [url]
-        guard lookahead > 0, let idx = cachedFilteredItems.firstIndex(where: { $0.url == url }) else {
+        guard lookahead > 0, let idx = filteredIndexByURL[url] ?? cachedFilteredItems.firstIndex(where: { $0.url == url }) else {
             return result
         }
         let upper = min(cachedFilteredItems.count, idx + 1 + lookahead)
@@ -686,18 +698,23 @@ final class AppModel: ObservableObject {
     }
 
     private func performOCR(for url: URL, generation: Int, commitImmediately: Bool) async {
+        guard !Task.isCancelled, loadGeneration == generation else {
+            inFlightOCR.remove(url)
+            return
+        }
         let meta = itemIndexByURL[url].flatMap { idx -> (Int64, Date)? in
             guard idx < items.count else { return nil }
             return (items[idx].fileSize, items[idx].modifiedAt)
         }
 
         let result = await Task.detached(priority: commitImmediately ? .userInitiated : .utility) { () -> ScanResult? in
-            try? PIIScrubber.scanImage(url: url)
+            guard !Task.isCancelled else { return nil }
+            return try? PIIScrubber.scanImage(url: url)
         }.value
 
         if let result, let meta {
             await cache.store(url: url, fileSize: meta.0, modifiedAt: meta.1, result: result)
-            await cache.flushIfNeeded(threshold: 25)
+            await cache.flushIfNeeded(threshold: Self.scanCacheFlushThreshold)
         }
 
         guard loadGeneration == generation else { return }
@@ -707,7 +724,7 @@ final class AppModel: ObservableObject {
         if commitImmediately || url == activeURL {
             pendingScanBuffer.removeValue(forKey: url)
             if applyScanResult(result, for: url) {
-                recomputeDerivedState()
+                recomputeFilteredItems()
             }
         } else {
             pendingScanBuffer[url] = result
@@ -774,53 +791,99 @@ final class AppModel: ObservableObject {
         guard !pendingScanBuffer.isEmpty else { return }
         let buffer = pendingScanBuffer
         pendingScanBuffer.removeAll()
-        var changed = false
+        var needsRefilter = false
         for (url, result) in buffer {
             if applyScanResult(result, for: url) {
-                changed = true
+                needsRefilter = true
             }
         }
-        if changed {
-            recomputeDerivedState()
+        if needsRefilter {
+            recomputeFilteredItems()
         }
     }
 
+    /// Applies an OCR result in O(1). Returns true only when active filter membership changed and a refilter is needed.
     private func applyScanResult(_ result: ScanResult, for url: URL) -> Bool {
         guard let idx = itemIndexByURL[url], idx < items.count else { return false }
-        let wasUnscanned = items[idx].scan == nil
+        let oldItem = items[idx]
+        let isSkipped = skipStore.isSkippedPath(url.path)
+        let wasMember = Self.matchesFilter(
+            item: oldItem,
+            isSkipped: isSkipped,
+            filter: filter,
+            query: debouncedSearchQuery
+        )
+        let wasUnscanned = oldItem.scan == nil
+
+        var counts = filterCounts
+        Self.adjustFilterCounts(&counts, for: oldItem, isSkipped: isSkipped, delta: -1)
         items[idx].scan = result
-        normalizedSearchByURL[url] = makeSearchText(for: items[idx])
+        let updatedItem = items[idx]
+        Self.adjustFilterCounts(&counts, for: updatedItem, isSkipped: isSkipped, delta: 1)
+        filterCounts = counts
         if wasUnscanned {
             scannedCount += 1
         }
-        return true
+
+        let isMember = Self.matchesFilter(
+            item: updatedItem,
+            isSkipped: isSkipped,
+            filter: filter,
+            query: debouncedSearchQuery
+        )
+        if wasMember && isMember, let fIdx = filteredIndexByURL[url], fIdx < cachedFilteredItems.count {
+            cachedFilteredItems[fIdx] = updatedItem
+            return false
+        }
+        return wasMember != isMember
     }
 
     private func appendDiscoveredBatch(_ batch: [ImageItem]) {
         items.reserveCapacity(items.count + batch.count)
+        var counts = filterCounts
+        var addedScanned = 0
         for item in batch {
             guard itemIndexByURL[item.url] == nil else { continue }
             itemIndexByURL[item.url] = items.count
             items.append(item)
-            normalizedSearchByURL[item.url] = makeSearchText(for: item)
+            let isSkipped = skipStore.isSkippedPath(item.url.path)
+            Self.adjustFilterCounts(&counts, for: item, isSkipped: isSkipped, delta: 1)
             if item.scan != nil {
-                scannedCount += 1
+                addedScanned += 1
             }
         }
+        filterCounts = counts
+        scannedCount += addedScanned
         scanTotal = items.count
-        recomputeDerivedState()
     }
 
-    private func makeSearchText(for item: ImageItem) -> String {
-        guard let scan = item.scan else {
-            return item.fileName.lowercased()
+    private func scheduleDiscoveryFilteredRefresh() {
+        let now = ContinuousClock.now
+        if now - lastDiscoveryRefresh >= Self.discoveryRefreshInterval {
+            lastDiscoveryRefresh = now
+            discoveryRefreshTask?.cancel()
+            discoveryRefreshTask = nil
+            recomputeFilteredItems()
+            return
         }
-        return "\(item.fileName.lowercased())\n\(scan.bucket.label.lowercased())\n\(scan.ocrText.lowercased())"
+        guard discoveryRefreshTask == nil else { return }
+        let generation = loadGeneration
+        discoveryRefreshTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.discoveryRefreshInterval)
+            guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
+            self.discoveryRefreshTask = nil
+            self.lastDiscoveryRefresh = ContinuousClock.now
+            self.recomputeFilteredItems()
+        }
     }
 
     private func cancelAllWork() {
         discoveryTask?.cancel()
         discoveryTask = nil
+        discoveryRefreshTask?.cancel()
+        discoveryRefreshTask = nil
+        sortTask?.cancel()
+        sortTask = nil
         backgroundScanTask?.cancel()
         backgroundScanTask = nil
         demandWorkerTask?.cancel()
@@ -851,64 +914,130 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func setFilteredItems(_ filtered: [ImageItem]) {
+        var indexMap: [URL: Int] = [:]
+        indexMap.reserveCapacity(filtered.count)
+        for (i, item) in filtered.enumerated() {
+            indexMap[item.url] = i
+        }
+        filteredIndexByURL = indexMap
+        visibleURLSet = Set(indexMap.keys)
+        cachedFilteredItems = filtered
+    }
+
     private func recomputeDerivedState() {
         _ = skippedRevision
         var counts = FilterCounts()
-        let query = debouncedSearchQuery
-        var filtered: [ImageItem] = []
-        filtered.reserveCapacity(items.count)
-
         for item in items {
-            let itemSkipped = skipStore.isSkipped(item.url)
-            if itemSkipped {
-                counts.skipped += 1
-            } else {
-                counts.all += 1
-                if let scan = item.scan {
-                    switch scan.bucket {
-                    case .receipt, .statement: counts.financial += 1
-                    case .uiChat: counts.uiChat += 1
-                    case .document: counts.document += 1
-                    case .image: counts.image += 1
-                    }
-                    if scan.hasPII {
-                        counts.hasPII += 1
-                    }
-                } else {
-                    counts.unscanned += 1
-                }
-            }
-
-            if matchesActiveFilter(item: item, isSkipped: itemSkipped, query: query) {
-                filtered.append(item)
-            }
+            let isSkipped = skipStore.isSkippedPath(item.url.path)
+            Self.adjustFilterCounts(&counts, for: item, isSkipped: isSkipped, delta: 1)
         }
-
         filterCounts = counts
-        sortItems(&filtered)
-        cachedFilteredItems = filtered
-        visibleURLSet = Set(filtered.map(\.url))
+        recomputeFilteredItems()
     }
 
-    private func recomputeFilteredItems() {
+    private func recomputeFilteredItems(
+        allowBackground: Bool? = nil,
+        afterUpdate: (() -> Void)? = nil
+    ) {
         _ = skippedRevision
+        derivedRevision += 1
+        let revision = derivedRevision
+        let generation = loadGeneration
+        let activeFilter = filter
+        let activeSort = sortOrder
         let query = debouncedSearchQuery
-        var filtered: [ImageItem] = []
-        filtered.reserveCapacity(items.count)
+        let useBackground = allowBackground ?? (items.count >= Self.backgroundSortThreshold)
 
+        sortTask?.cancel()
+        sortTask = nil
+
+        if !useBackground {
+            let filtered = Self.filterAndSort(
+                items: items,
+                skippedPaths: skipStore.allPaths(),
+                filter: activeFilter,
+                sortOrder: activeSort,
+                query: query
+            )
+            setFilteredItems(filtered)
+            afterUpdate?()
+            return
+        }
+
+        let snapshot = items
+        let skippedSnapshot = skipStore.allPaths()
+        sortTask = Task { [weak self] in
+            let filtered = await Task.detached(priority: .userInitiated) {
+                Self.filterAndSort(
+                    items: snapshot,
+                    skippedPaths: skippedSnapshot,
+                    filter: activeFilter,
+                    sortOrder: activeSort,
+                    query: query
+                )
+            }.value
+            guard let self,
+                  !Task.isCancelled,
+                  self.loadGeneration == generation,
+                  self.derivedRevision == revision else { return }
+            self.sortTask = nil
+            self.setFilteredItems(filtered)
+            afterUpdate?()
+        }
+    }
+
+    private nonisolated static func adjustFilterCounts(
+        _ counts: inout FilterCounts,
+        for item: ImageItem,
+        isSkipped: Bool,
+        delta: Int
+    ) {
+        if isSkipped {
+            counts.skipped += delta
+            return
+        }
+        counts.all += delta
+        if let scan = item.scan {
+            switch scan.bucket {
+            case .receipt, .statement: counts.financial += delta
+            case .uiChat: counts.uiChat += delta
+            case .document: counts.document += delta
+            case .image: counts.image += delta
+            }
+            if scan.hasPII {
+                counts.hasPII += delta
+            }
+        } else {
+            counts.unscanned += delta
+        }
+    }
+
+    private nonisolated static func filterAndSort(
+        items: [ImageItem],
+        skippedPaths: Set<String>,
+        filter: SidebarFilter,
+        sortOrder: SortOrder,
+        query: String
+    ) -> [ImageItem] {
+        var filtered: [ImageItem] = []
+        filtered.reserveCapacity(filter == .all && query.isEmpty ? items.count : min(items.count, 512))
         for item in items {
-            let itemSkipped = skipStore.isSkipped(item.url)
-            if matchesActiveFilter(item: item, isSkipped: itemSkipped, query: query) {
+            let isSkipped = skippedPaths.contains(item.url.path)
+            if matchesFilter(item: item, isSkipped: isSkipped, filter: filter, query: query) {
                 filtered.append(item)
             }
         }
-
-        sortItems(&filtered)
-        cachedFilteredItems = filtered
-        visibleURLSet = Set(filtered.map(\.url))
+        sortItems(&filtered, order: sortOrder)
+        return filtered
     }
 
-    private func matchesActiveFilter(item: ImageItem, isSkipped: Bool, query: String) -> Bool {
+    private nonisolated static func matchesFilter(
+        item: ImageItem,
+        isSkipped: Bool,
+        filter: SidebarFilter,
+        query: String
+    ) -> Bool {
         if filter == .skipped {
             guard isSkipped else { return false }
         } else if isSkipped {
@@ -934,15 +1063,34 @@ final class AppModel: ObservableObject {
         }
 
         guard !query.isEmpty else { return true }
-        return normalizedSearchByURL[item.url]?.contains(query) == true
+        if item.fileName.range(of: query, options: [.caseInsensitive, .literal]) != nil {
+            return true
+        }
+        if let scan = item.scan {
+            if scan.bucket.label.range(of: query, options: [.caseInsensitive, .literal]) != nil {
+                return true
+            }
+            if scan.ocrText.range(of: query, options: [.caseInsensitive, .literal]) != nil {
+                return true
+            }
+        }
+        return false
     }
 
-    private func sortItems(_ list: inout [ImageItem]) {
-        switch sortOrder {
-        case .newest: list.sort { $0.modifiedAt > $1.modifiedAt }
-        case .oldest: list.sort { $0.modifiedAt < $1.modifiedAt }
-        case .largest: list.sort { $0.fileSize > $1.fileSize }
-        case .name: list.sort { $0.fileName.localizedCaseInsensitiveCompare($1.fileName) == .orderedAscending }
+    private nonisolated static func sortItems(_ list: inout [ImageItem], order: SortOrder) {
+        switch order {
+        case .newest:
+            list.sort { $0.modifiedAt > $1.modifiedAt }
+        case .oldest:
+            list.sort { $0.modifiedAt < $1.modifiedAt }
+        case .largest:
+            list.sort { $0.fileSize > $1.fileSize }
+        case .name:
+            // Schwartzian transform avoids repeated ICU locale comparisons during sort.
+            list = list
+                .map { (key: $0.fileName.lowercased(), item: $0) }
+                .sorted { $0.key < $1.key }
+                .map(\.item)
         }
     }
 
@@ -1101,13 +1249,11 @@ final class AppModel: ObservableObject {
                 )
                 items[idx] = updated
                 itemIndexByURL[newURL] = idx
-                normalizedSearchByURL.removeValue(forKey: item.url)
-                normalizedSearchByURL[newURL] = makeSearchText(for: updated)
                 if let buffered = pendingScanBuffer.removeValue(forKey: item.url) {
                     pendingScanBuffer[newURL] = buffered
                 }
                 cancelDemandOCR(for: item.url)
-                recomputeDerivedState()
+                recomputeFilteredItems()
             }
             if selection.remove(item.url) != nil {
                 selection.insert(newURL)
@@ -1288,9 +1434,14 @@ final class AppModel: ObservableObject {
         )
 
         if let existingIdx = itemIndexByURL[std], existingIdx < items.count {
-            let wasScanned = items[existingIdx].scan != nil
+            let oldItem = items[existingIdx]
+            let wasScanned = oldItem.scan != nil
+            var counts = filterCounts
+            let isSkipped = skipStore.isSkippedPath(std.path)
+            Self.adjustFilterCounts(&counts, for: oldItem, isSkipped: isSkipped, delta: -1)
             items[existingIdx] = newItem
-            normalizedSearchByURL[std] = makeSearchText(for: newItem)
+            Self.adjustFilterCounts(&counts, for: newItem, isSkipped: isSkipped, delta: 1)
+            filterCounts = counts
             if wasScanned && newItem.scan == nil {
                 scannedCount = max(0, scannedCount - 1)
             } else if !wasScanned && newItem.scan != nil {
@@ -1299,13 +1450,16 @@ final class AppModel: ObservableObject {
         } else {
             itemIndexByURL[std] = items.count
             items.append(newItem)
-            normalizedSearchByURL[std] = makeSearchText(for: newItem)
+            var counts = filterCounts
+            let isSkipped = skipStore.isSkippedPath(std.path)
+            Self.adjustFilterCounts(&counts, for: newItem, isSkipped: isSkipped, delta: 1)
+            filterCounts = counts
             if newItem.scan != nil {
                 scannedCount += 1
             }
             scanTotal = items.count
         }
-        recomputeDerivedState()
+        recomputeFilteredItems()
 
         if newItem.scan == nil {
             let generation = loadGeneration
@@ -1314,7 +1468,7 @@ final class AppModel: ObservableObject {
                 if let hit = await self.cache.lookup(url: std, fileSize: newItem.fileSize, modifiedAt: newItem.modifiedAt) {
                     guard self.loadGeneration == generation else { return }
                     if self.applyScanResult(hit, for: std) {
-                        self.recomputeDerivedState()
+                        self.recomputeFilteredItems()
                     }
                 } else {
                     guard self.loadGeneration == generation else { return }
@@ -1346,17 +1500,21 @@ final class AppModel: ObservableObject {
 
     private func removeItemsLocally(_ urls: Set<URL>) {
         guard !urls.isEmpty else { return }
+        var counts = filterCounts
         for url in urls {
-            normalizedSearchByURL.removeValue(forKey: url)
             pendingScanBuffer.removeValue(forKey: url)
             cancelDemandOCR(for: url)
             selection.remove(url)
+            if let idx = itemIndexByURL[url], idx < items.count {
+                let isSkipped = skipStore.isSkippedPath(url.path)
+                Self.adjustFilterCounts(&counts, for: items[idx], isSkipped: isSkipped, delta: -1)
+            }
         }
 
         var kept: [ImageItem] = []
-        kept.reserveCapacity(items.count)
+        kept.reserveCapacity(max(0, items.count - urls.count))
         var newIndexMap: [URL: Int] = [:]
-        newIndexMap.reserveCapacity(items.count)
+        newIndexMap.reserveCapacity(max(0, items.count - urls.count))
         var newScannedCount = 0
 
         for item in items {
@@ -1372,9 +1530,13 @@ final class AppModel: ObservableObject {
 
         items = kept
         itemIndexByURL = newIndexMap
+        filterCounts = counts
         scannedCount = newScannedCount
         scanTotal = kept.count
-        recomputeDerivedState()
+
+        // Remove from cachedFilteredItems in place to preserve sort order without re-sorting.
+        let filteredKept = cachedFilteredItems.filter { !urls.contains($0.url) }
+        setFilteredItems(filteredKept)
     }
 
     private func nextURLAfterRemoving(_ urls: [URL]) -> URL? {

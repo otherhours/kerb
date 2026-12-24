@@ -165,59 +165,61 @@ public enum PIIScrubber {
 
     /// Loads an image with EXIF orientation baked in, alpha flattened on white, and all metadata dropped.
     public static func loadCleanImage(url: URL, maxPixelSize: Int? = nil) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            throw PIIScrubberError.cannotOpenImage(url)
-        }
+        try autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                throw PIIScrubberError.cannotOpenImage(url)
+            }
 
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let pw = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
-        let ph = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
-        let maxDim = max(pw, ph)
-        let targetMax: Int
-        if let limit = maxPixelSize, limit > 0, maxDim > 0 {
-            targetMax = min(maxDim, limit)
-        } else {
-            targetMax = maxDim
-        }
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let pw = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+            let ph = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+            let maxDim = max(pw, ph)
+            let targetMax: Int
+            if let limit = maxPixelSize, limit > 0, maxDim > 0 {
+                targetMax = min(maxDim, limit)
+            } else {
+                targetMax = maxDim
+            }
 
-        let rawImage: CGImage?
-        if targetMax > 0 {
-            let thumbOpts: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: targetMax,
-                kCGImageSourceShouldCacheImmediately: true,
-            ]
-            rawImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary)
-        } else {
-            rawImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        }
+            let rawImage: CGImage?
+            if targetMax > 0 {
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: targetMax,
+                    kCGImageSourceShouldCacheImmediately: true,
+                ]
+                rawImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary)
+            } else {
+                rawImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            }
 
-        guard let img = rawImage else {
-            throw PIIScrubberError.cannotDecodeImage(url)
-        }
+            guard let img = rawImage else {
+                throw PIIScrubberError.cannotDecodeImage(url)
+            }
 
-        let w = img.width
-        let h = img.height
-        guard let ctx = CGContext(
-            data: nil,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-        ) else {
-            throw PIIScrubberError.contextCreationFailed
-        }
-        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            let w = img.width
+            let h = img.height
+            guard let ctx = CGContext(
+                data: nil,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) else {
+                throw PIIScrubberError.contextCreationFailed
+            }
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
 
-        guard let clean = ctx.makeImage() else {
-            throw PIIScrubberError.contextCreationFailed
+            guard let clean = ctx.makeImage() else {
+                throw PIIScrubberError.contextCreationFailed
+            }
+            return clean
         }
-        return clean
     }
 
     public static func detectPII(
@@ -435,37 +437,46 @@ public enum PIIScrubber {
     }
 
     public static func scanImage(url: URL, options: ScrubOptions = ScrubOptions()) throws -> ScanResult {
-        let headerSize = imagePixelSize(url: url)
-        // Skip expensive pixel decoding & Vision OCR for tiny icon/favicon assets.
-        if let size = headerSize, size.width < 96 && size.height < 96 {
+        try autoreleasepool {
+            let headerSize = imagePixelSize(url: url)
+            // Skip expensive pixel decoding & Vision OCR for tiny icon/favicon assets.
+            if let size = headerSize, size.width < 96 && size.height < 96 {
+                return ScanResult(
+                    bucket: .image,
+                    piiCounts: [:],
+                    ocrText: "",
+                    pixelWidth: size.width,
+                    pixelHeight: size.height
+                )
+            }
+
+            // Cap total decoded pixels (~4.9 MP) while preserving aspect ratio for tall receipts/screenshots.
+            let maxOCRTotalPixels = 2560 * 1920
+            let ocrLimit: Int?
+            if let size = headerSize {
+                let totalPixels = Double(size.width) * Double(size.height)
+                if totalPixels > Double(maxOCRTotalPixels) {
+                    let scale = sqrt(Double(maxOCRTotalPixels) / totalPixels)
+                    ocrLimit = max(1600, Int((Double(max(size.width, size.height)) * scale).rounded()))
+                } else {
+                    ocrLimit = nil
+                }
+            } else {
+                ocrLimit = nil
+            }
+
+            let clean = try loadCleanImage(url: url, maxPixelSize: ocrLimit)
+            let (detections, lines) = try detectPII(in: clean, options: options)
+            let text = lines.joined(separator: "\n")
+            let bucket = ImageClassifier.classify(ocrText: text, fileName: url.lastPathComponent)
             return ScanResult(
-                bucket: .image,
-                piiCounts: [:],
-                ocrText: "",
-                pixelWidth: size.width,
-                pixelHeight: size.height
+                bucket: bucket,
+                piiCounts: countEntities(detections),
+                ocrText: text,
+                pixelWidth: headerSize?.width ?? clean.width,
+                pixelHeight: headerSize?.height ?? clean.height
             )
         }
-
-        // Only downsample oversized multi-megapixel photos; tall screenshots/receipts stay crisp.
-        let ocrLimit: Int?
-        if let size = headerSize, size.width * size.height > 3072 * 3072 {
-            ocrLimit = 3072
-        } else {
-            ocrLimit = nil
-        }
-
-        let clean = try loadCleanImage(url: url, maxPixelSize: ocrLimit)
-        let (detections, lines) = try detectPII(in: clean, options: options)
-        let text = lines.joined(separator: "\n")
-        let bucket = ImageClassifier.classify(ocrText: text, fileName: url.lastPathComponent)
-        return ScanResult(
-            bucket: bucket,
-            piiCounts: countEntities(detections),
-            ocrText: text,
-            pixelWidth: headerSize?.width ?? clean.width,
-            pixelHeight: headerSize?.height ?? clean.height
-        )
     }
 
     public static func countEntities(_ detections: [PIIDetection]) -> [String: Int] {

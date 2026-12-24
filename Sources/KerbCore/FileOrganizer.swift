@@ -231,9 +231,9 @@ public final class FileOrganizer {
         hideScrubbed: Bool,
         pruneDevDirectories: Bool = true,
         excludedDirectoryNames: Set<String> = defaultExcludedDirectoryNames,
-        batchSize: Int = 100,
-        batchInterval: Duration = .milliseconds(150),
-        progressTickInterval: Int = 500
+        batchSize: Int = 250,
+        batchInterval: Duration = .milliseconds(250),
+        progressTickInterval: Int = 1000
     ) -> AsyncStream<EnumerationProgress> {
         AsyncStream { continuation in
             let worker = Task.detached(priority: .utility) {
@@ -319,7 +319,7 @@ public final class FileOrganizer {
             .contentModificationDateKey,
             .creationDateKey,
         ]
-        var seen: Set<URL> = []
+        var seen: Set<String> = []
         var checkedEntries = 0
         var foundImages = 0
         var skippedDirectories = 0
@@ -339,53 +339,59 @@ public final class FileOrganizer {
                 continue
             }
 
-            for case let url as URL in enumerator {
-                if isCancelled() { return }
-                checkedEntries += 1
+            while true {
+                let shouldStop = autoreleasepool { () -> Bool in
+                    if isCancelled() { return true }
+                    guard let url = enumerator.nextObject() as? URL else { return true }
+                    checkedEntries += 1
 
-                // Read resourceValues directly from the enumerator URL to reuse prefetched metadata.
-                if includeSubfolders && pruneDevDirectories {
-                    let name = url.lastPathComponent.lowercased()
-                    if excludedDirectoryNames.contains(name),
-                       let dirVals = try? url.resourceValues(forKeys: [.isDirectoryKey]),
-                       dirVals.isDirectory == true {
-                        enumerator.skipDescendants()
-                        skippedDirectories += 1
-                        onEntry(checkedEntries, foundImages, skippedDirectories, nil)
-                        continue
+                    // Read resourceValues directly from the enumerator URL to reuse prefetched metadata.
+                    if includeSubfolders && pruneDevDirectories {
+                        let name = url.lastPathComponent.lowercased()
+                        if excludedDirectoryNames.contains(name),
+                           let dirVals = try? url.resourceValues(forKeys: [.isDirectoryKey]),
+                           dirVals.isDirectory == true {
+                            enumerator.skipDescendants()
+                            skippedDirectories += 1
+                            onEntry(checkedEntries, foundImages, skippedDirectories, nil)
+                            return false
+                        }
                     }
-                }
 
-                // Skip non-image extensions before standardizing paths or reading resource values.
-                guard SupportedImages.isSupported(url: url) else {
-                    if checkedEntries % 250 == 0 {
-                        onEntry(checkedEntries, foundImages, skippedDirectories, nil)
+                    // Skip non-image extensions before standardizing paths or reading resource values.
+                    guard SupportedImages.isSupported(url: url) else {
+                        if checkedEntries % 500 == 0 {
+                            onEntry(checkedEntries, foundImages, skippedDirectories, nil)
+                        }
+                        return false
                     }
-                    continue
+
+                    guard let vals = try? url.resourceValues(forKeys: keys),
+                          vals.isRegularFile == true else {
+                        return false
+                    }
+
+                    let standardized = url.standardizedFileURL
+                    let path = standardized.path
+                    guard !seen.contains(path) else { return false }
+                    let stem = standardized.deletingPathExtension().lastPathComponent
+                    if hideScrubbed && stem.hasSuffix(".scrubbed") { return false }
+
+                    seen.insert(path)
+                    foundImages += 1
+                    let modified = vals.contentModificationDate ?? .distantPast
+                    let created = vals.creationDate ?? modified
+                    let item = ImageItem(
+                        url: standardized,
+                        sourceRoot: standardizedRoot,
+                        fileSize: Int64(vals.fileSize ?? 0),
+                        modifiedAt: modified,
+                        createdAt: created
+                    )
+                    onEntry(checkedEntries, foundImages, skippedDirectories, item)
+                    return false
                 }
-
-                guard let vals = try? url.resourceValues(forKeys: keys),
-                      vals.isRegularFile == true else {
-                    continue
-                }
-
-                let standardized = url.standardizedFileURL
-                guard !seen.contains(standardized) else { continue }
-                let stem = standardized.deletingPathExtension().lastPathComponent
-                if hideScrubbed && stem.hasSuffix(".scrubbed") { continue }
-
-                seen.insert(standardized)
-                foundImages += 1
-                let modified = vals.contentModificationDate ?? .distantPast
-                let created = vals.creationDate ?? modified
-                let item = ImageItem(
-                    url: standardized,
-                    sourceRoot: standardizedRoot,
-                    fileSize: Int64(vals.fileSize ?? 0),
-                    modifiedAt: modified,
-                    createdAt: created
-                )
-                onEntry(checkedEntries, foundImages, skippedDirectories, item)
+                if shouldStop { break }
             }
         }
     }

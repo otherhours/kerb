@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @main
@@ -9,6 +10,9 @@ struct KerbApp: App {
             ContentView()
                 .environmentObject(model)
                 .frame(minWidth: 960, minHeight: 640)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    model.flushCache()
+                }
         }
         .defaultSize(width: 1320, height: 860)
         .commands {

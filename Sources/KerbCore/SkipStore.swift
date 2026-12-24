@@ -23,6 +23,11 @@ public final class SkipStore {
         skippedPaths.contains(url.standardizedFileURL.path)
     }
 
+    /// Fast-path lookup when the caller already holds a standardized file path.
+    public func isSkippedPath(_ standardizedPath: String) -> Bool {
+        skippedPaths.contains(standardizedPath)
+    }
+
     public func skip(_ url: URL) {
         skippedPaths.insert(url.standardizedFileURL.path)
         save()
