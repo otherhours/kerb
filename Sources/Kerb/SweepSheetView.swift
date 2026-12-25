@@ -10,113 +10,113 @@ struct SweepSheetView: View {
         let candidates = model.throwawayCandidates
         let totalBytes = candidates.reduce(Int64(0)) { $0 + $1.fileSize }
 
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Sweep Throwaway Screenshots")
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: 18, weight: .semibold, design: .rounded))
                     Text("Only macOS screenshots classified as UI / Chat and untouched past the age limit. Receipts, statements, documents, downloads, unscanned, and skipped images are never included.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(EditorialType.meta)
+                        .foregroundStyle(EditorialPalette.mutedText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                Button {
+                EditorialCircleIconButton(symbol: "xmark", helpText: "Close") {
                     dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
             }
 
             HStack(spacing: 12) {
-                Picker("Older than", selection: $model.throwawayAgeThreshold) {
+                Text("Older than")
+                    .font(EditorialType.metaStrong)
+                    .foregroundStyle(EditorialPalette.mutedText)
+                EditorialMenuPill(label: model.throwawayAgeThreshold.label) {
                     ForEach(ThrowawayAgeThreshold.allCases) { threshold in
-                        Text(threshold.label).tag(threshold)
+                        Button {
+                            model.throwawayAgeThreshold = threshold
+                        } label: {
+                            HStack {
+                                Text(threshold.label)
+                                if model.throwawayAgeThreshold == threshold { Image(systemName: "checkmark") }
+                            }
+                        }
                     }
                 }
-                .frame(width: 190)
 
                 Spacer()
 
                 Text("\(candidates.count) screenshot\(candidates.count == 1 ? "" : "s") · \(Formatting.fileSize(totalBytes))")
-                    .font(.callout.weight(.semibold))
+                    .font(EditorialType.control)
                     .monospacedDigit()
             }
 
             if model.unscannedCount > 0 {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Image(systemName: "info.circle")
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 13))
+                        .foregroundStyle(EditorialPalette.mutedText)
                     Text("\(model.unscannedCount.formatted()) image\(model.unscannedCount == 1 ? "" : "s") not yet OCR'd — Kerb won't sweep unscanned files.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(EditorialType.meta)
+                        .foregroundStyle(EditorialPalette.mutedText)
                     Spacer()
-                    Button("Scan All") {
+                    EditorialActionPill(title: "Scan All", compact: true) {
                         model.startFullBackgroundScan()
                     }
-                    .controlSize(.small)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(EditorialPalette.subtleFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(EditorialPalette.hairline, lineWidth: 0.75))
             }
 
-            Divider()
+            EditorialRule()
 
             if candidates.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle")
-                        .font(.system(size: 36, weight: .light))
-                        .foregroundStyle(.green)
+                    EditorialIconTile(symbol: "checkmark", tint: EditorialPalette.emeraldText, size: 52)
                     Text("Nothing to sweep")
-                        .font(.headline)
+                        .font(EditorialType.sectionTitle)
                     Text("No scanned UI / Chat screenshots are older than \(model.throwawayAgeThreshold.label).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(EditorialType.meta)
+                        .foregroundStyle(EditorialPalette.mutedText)
                 }
                 .frame(maxWidth: .infinity, minHeight: 180)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 8) {
+                    LazyVStack(spacing: 6) {
                         ForEach(candidates) { item in
                             SweepCandidateRow(item: item)
                         }
                     }
                     .padding(.vertical, 2)
                 }
-                .frame(minHeight: 180, maxHeight: 340)
+                .frame(minHeight: 180, maxHeight: 330)
             }
 
-            Divider()
+            EditorialRule()
 
             HStack {
                 Text("Moves files to macOS Trash (recoverable).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
                 Spacer()
-                Button("Cancel") {
+                EditorialActionPill(title: "Cancel") {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
-                Button(role: .destructive) {
+                EditorialActionPill(
+                    title: candidates.isEmpty ? "Move to Trash" : "Move \(candidates.count) to Trash",
+                    icon: "trash",
+                    tint: AppTheme.terracotta,
+                    disabled: candidates.isEmpty
+                ) {
                     model.sweepThrowaways(candidates)
-                } label: {
-                    Label(
-                        candidates.isEmpty
-                            ? "Move to Trash"
-                            : "Move \(candidates.count) to Trash",
-                        systemImage: "trash"
-                    )
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(candidates.isEmpty)
             }
         }
-        .padding(20)
-        .frame(width: 540)
+        .padding(22)
+        .frame(width: 560)
+        .background(EditorialPalette.canvasBase)
     }
 }
 
@@ -125,47 +125,49 @@ private struct SweepCandidateRow: View {
     @State private var thumb: CGImage?
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(EditorialPalette.mediaWell)
                 if let thumb {
                     Image(decorative: thumb, scale: 1.0)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
                 } else {
                     Image(systemName: "camera.viewfinder")
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 13))
+                        .foregroundStyle(EditorialPalette.mutedText.opacity(0.6))
                 }
             }
-            .frame(width: 44, height: 32)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .frame(width: 46, height: 34)
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08))
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(EditorialPalette.hairline, lineWidth: 0.6)
             )
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.fileName)
-                    .font(.callout)
+                    .font(EditorialType.body.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
                 HStack(spacing: 6) {
                     Text(Formatting.date(item.createdAt))
-                    Text("·")
+                    EditorialDot()
                     Text(Formatting.fileSize(item.fileSize))
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .font(EditorialType.meta)
+                .foregroundStyle(EditorialPalette.mutedText)
+                .monospacedDigit()
             }
 
             Spacer()
 
-            BadgePill(text: "UI / Chat", tint: .secondary)
+            EditorialBadgePill(text: "UI / Chat")
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(EditorialPalette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .task(id: item.url) {
             if let hit = ThumbnailCache.shared.cachedThumbnail(for: item.url, maxPixelSize: 128) {
                 thumb = hit

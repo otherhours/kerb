@@ -16,12 +16,15 @@ struct ScrubSheetView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
+            EditorialRule(opacity: 0.7)
+            optionsBar
+            EditorialRule(opacity: 0.7)
             previewArea
-            Divider()
+            EditorialRule(opacity: 0.7)
             footer
         }
-        .frame(minWidth: 960, minHeight: 640)
+        .background(EditorialPalette.canvasBase)
+        .frame(minWidth: 960, minHeight: 620)
         .task(id: options) {
             await runPreview()
         }
@@ -31,73 +34,107 @@ struct ScrubSheetView: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Scrub PII — \(item.fileName)")
-                    .font(.headline)
+                    .font(.system(size: 18, weight: .semibold, design: .rounded))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 Text("Runs 100% locally via Apple Vision + NaturalLanguage. EXIF/GPS metadata is stripped on save.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
             }
             Spacer()
-            Button("Close") { dismiss() }
+            EditorialActionPill(title: "Close", compact: true) { dismiss() }
                 .keyboardShortcut(.cancelAction)
         }
-        .padding()
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+    }
+
+    private var optionsBar: some View {
+        HStack(spacing: 8) {
+            EditorialTogglePill(
+                title: "Order / conf. codes",
+                isOn: $options.redactOrderCodes,
+                tint: AppTheme.terracotta,
+                textTint: EditorialPalette.terracottaText
+            )
+            EditorialTogglePill(
+                title: "Dates",
+                isOn: $options.includeDates,
+                tint: AppTheme.terracotta,
+                textTint: EditorialPalette.terracottaText
+            )
+            EditorialTogglePill(
+                title: "Orgs",
+                isOn: $options.redactOrgs,
+                tint: AppTheme.terracotta,
+                textTint: EditorialPalette.terracottaText
+            )
+            EditorialTogglePill(
+                title: "URLs",
+                isOn: $options.redactURLs,
+                tint: AppTheme.terracotta,
+                textTint: EditorialPalette.terracottaText
+            )
+            EditorialTogglePill(
+                title: "Keep places",
+                isOn: $options.keepPlaces,
+                tint: AppTheme.emerald,
+                textTint: EditorialPalette.emeraldText
+            )
+            Spacer()
+            HStack(spacing: 8) {
+                Text("Padding \(Int(options.padding))px")
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
+                    .monospacedDigit()
+                Slider(value: $options.padding, in: 0...14, step: 1)
+                    .tint(EditorialPalette.emeraldBright)
+                    .frame(width: 96)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .background(EditorialPalette.sidebarBase.opacity(0.55))
     }
 
     private var previewArea: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 14) {
-                Toggle("Order / conf. codes", isOn: $options.redactOrderCodes)
-                Toggle("Include dates", isOn: $options.includeDates)
-                Toggle("Redact orgs", isOn: $options.redactOrgs)
-                Toggle("Redact URLs", isOn: $options.redactURLs)
-                Toggle("Keep places", isOn: $options.keepPlaces)
-                Spacer()
-                HStack(spacing: 6) {
-                    Text("Padding: \(Int(options.padding))px")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Slider(value: $options.padding, in: 0...14, step: 1)
-                        .frame(width: 100)
-                }
-            }
-            .padding(.horizontal)
-            .padding(.top, 12)
-
             if let errorText {
                 ContentUnavailableView("Preview Failed", systemImage: "exclamationmark.triangle", description: Text(errorText))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let outcome {
-                HStack(spacing: 14) {
+                HStack(spacing: 16) {
                     imageCard(title: "Original", cgImage: outcome.originalImage)
                     imageCard(title: "Scrubbed Preview", cgImage: outcome.redactedImage)
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
 
-                HStack(spacing: 16) {
-                    Label(
-                        "Redacted \(outcome.redactedTotal): \(ScrubOutcome.formatCounts(outcome.redactedCounts))",
-                        systemImage: "checkmark.shield"
+                HStack(spacing: 10) {
+                    EditorialBadgePill(
+                        text: "Redacted \(outcome.redactedTotal): \(ScrubOutcome.formatCounts(outcome.redactedCounts))",
+                        tint: AppTheme.terracotta,
+                        textColor: EditorialPalette.terracottaText
                     )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
 
                     Spacer()
 
                     if outcome.remainingTotal > 0 {
-                        Label(
-                            "Still detected on re-scan: \(ScrubOutcome.formatCounts(outcome.remainingCounts))",
-                            systemImage: "exclamationmark.triangle.fill"
+                        EditorialBadgePill(
+                            text: "Still detected: \(ScrubOutcome.formatCounts(outcome.remainingCounts))",
+                            tint: AppTheme.terracotta,
+                            textColor: EditorialPalette.terracottaText
                         )
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.orange)
                     } else {
-                        Label("Re-scan clean (0 PII detected)", systemImage: "checkmark.circle.fill")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.green)
+                        EditorialBadgePill(
+                            text: "Re-scan clean (0 PII)",
+                            tint: AppTheme.emerald,
+                            textColor: EditorialPalette.emeraldText
+                        )
                     }
                 }
-                .padding(.horizontal)
-                .padding(.bottom, 10)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
             } else {
                 ProgressView("Analyzing locally with Vision OCR…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -106,31 +143,32 @@ struct ScrubSheetView: View {
     }
 
     private func imageCard(title: String, cgImage: CGImage) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .font(EditorialType.metaStrong)
+                .foregroundStyle(EditorialPalette.mutedText)
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(nsColor: .underPageBackgroundColor))
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(EditorialPalette.mediaWell)
                 Image(decorative: cgImage, scale: 1.0)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .padding(8)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .padding(10)
             }
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08))
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(EditorialPalette.hairline, lineWidth: 0.75)
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var footer: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Text("OCR can miss blurry/handwritten text, faces, signatures, and QR/barcodes.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .font(EditorialType.meta)
+                .foregroundStyle(EditorialPalette.mutedText)
             Spacer()
             if isProcessing {
                 ProgressView()
@@ -138,19 +176,22 @@ struct ScrubSheetView: View {
                     .padding(.trailing, 4)
             }
 
-            Button("Save Copy") {
+            EditorialActionPill(title: "Save Copy", disabled: outcome == nil || isProcessing) {
                 guard let outcome else { return }
                 model.saveScrubbed(source: item, redactedImage: outcome.redactedImage, trashOriginal: false)
             }
-            .disabled(outcome == nil || isProcessing)
 
-            Button("Save & Trash Original") {
+            EditorialActionPill(title: "Save & Trash Original", disabled: outcome == nil || isProcessing) {
                 guard let outcome else { return }
                 model.saveScrubbed(source: item, redactedImage: outcome.redactedImage, trashOriginal: true)
             }
-            .disabled(outcome == nil || isProcessing)
 
-            Button("Save to Keep & Trash Original") {
+            EditorialActionPill(
+                title: "Save to Keep & Trash Original",
+                icon: "checkmark.shield",
+                tint: AppTheme.emerald,
+                disabled: outcome == nil || isProcessing
+            ) {
                 guard let outcome else { return }
                 model.saveScrubbed(
                     source: item,
@@ -159,10 +200,9 @@ struct ScrubSheetView: View {
                     trashOriginal: true
                 )
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(outcome == nil || isProcessing)
         }
-        .padding()
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
     }
 
     private func runPreview() async {
