@@ -138,6 +138,7 @@ final class AppModel: ObservableObject {
     @Published var hideScrubbed = false
     @Published var thumbnailSize: Double = 320
     @Published var showPreviewPane = false
+    @Published var showSidebar = true
 
     private var items: [ImageItem] = []
     @Published var viewMode: ViewMode = .queue

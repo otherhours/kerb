@@ -6,32 +6,76 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var pdfScrubModel: PDFScrubModel
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var navNS
+    @Namespace private var modeNS
+    @FocusState private var isSearchFocused: Bool
+
+    @State private var sidebarWidth: CGFloat = 228
+    @State private var dragStartWidth: CGFloat? = nil
     @State private var isDropTargeted = false
 
     var body: some View {
-        NavigationSplitView {
-            sidebar
-        } detail: {
+        HStack(spacing: 0) {
+            if model.showSidebar {
+                editorialSidebar
+                    .frame(width: sidebarWidth)
+                    .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Sidebar navigation")
+
+                // Resizable hairline divider (200–300pt) matching Pica
+                Rectangle()
+                    .fill(EditorialPalette.hairline)
+                    .frame(width: 1)
+                    .padding(.horizontal, 2)
+                    .contentShape(Rectangle())
+                    .pointerStyle(.columnResize)
+                    .gesture(
+                        DragGesture(minimumDistance: 1)
+                            .onChanged { value in
+                                let base = dragStartWidth ?? sidebarWidth
+                                if dragStartWidth == nil { dragStartWidth = sidebarWidth }
+                                sidebarWidth = min(300, max(200, base + value.translation.width))
+                            }
+                            .onEnded { _ in
+                                dragStartWidth = nil
+                            }
+                    )
+                    .ignoresSafeArea()
+                    .padding(.horizontal, -2)
+            }
+
             ZStack(alignment: .bottom) {
-                mainArea
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    topChromeBar
+
+                    mainArea
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .background(EditorialPalette.canvasBase)
+
+                if isDropTargeted {
+                    EditorialDropOverlay(
+                        icon: "tray.and.arrow.down.fill",
+                        title: "Drop folders or a PDF to open locally",
+                        subtitle: "Processed offline · nothing leaves this Mac"
+                    )
+                }
 
                 if let toast = model.toastMessage {
-                    Text(toast)
-                        .font(.callout.weight(.medium))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.regularMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
-                        .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
-                        .padding(.bottom, model.viewMode == .queue ? 84 : 18)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    EditorialToast(message: toast)
+                        .padding(.bottom, model.viewMode == .queue && !model.folders.isEmpty ? 76 : 22)
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .animation(.easeInOut(duration: 0.18), value: model.toastMessage)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(editorialMotion(.spring(duration: 0.28), reduceMotion: reduceMotion), value: model.toastMessage)
         }
-        .searchable(text: $model.searchQuery, prompt: "Search filename or OCR text")
-        .toolbar { toolbarContent }
+        .animation(editorialMotion(.spring(duration: 0.24, bounce: 0.1), reduceMotion: reduceMotion), value: model.showSidebar)
+        .ignoresSafeArea(.container, edges: .top)
         .sheet(item: $model.scrubSheetItem) { item in
             ScrubSheetView(item: item)
                 .environmentObject(model)
@@ -54,131 +98,228 @@ struct ContentView: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleFolderDrop(providers)
         }
-        .overlay {
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
-                    .padding(8)
-                    .allowsHitTesting(false)
-            }
-        }
     }
 
-    // MARK: - Sidebar
+    // MARK: - Editorial Sidebar (matching Pica)
 
-    private var sidebar: some View {
-        List {
-            Section("Views") {
-                ForEach(SidebarFilter.allCases) { f in
-                    Button {
-                        model.filter = f
-                    } label: {
-                        HStack {
-                            Label(f.label, systemImage: f.systemImage)
-                            Spacer()
-                            Text("\(model.count(for: f))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.vertical, 2)
-                    .padding(.horizontal, 6)
-                    .background(
-                        model.filter == f ? Color.accentColor.opacity(0.16) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6)
-                    )
-                }
+    private var editorialSidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Spacer().frame(height: 36)
+
+            // SF Pro Rounded lowercase wordmark with terracotta dot
+            HStack(alignment: .center, spacing: 5.5) {
+                Text("kerb")
+                    .font(.system(size: 22, weight: .black, design: .rounded))
+                    .tracking(-0.5)
+                    .foregroundStyle(.primary)
+                Circle()
+                    .fill(EditorialPalette.terracottaBright)
+                    .frame(width: 5.5, height: 5.5)
+                    .offset(y: 2)
+                    .accessibilityHidden(true)
+                Spacer()
             }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 14)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Kerb")
 
-            Section {
-                if model.folders.isEmpty {
-                    Text("No folders added yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(model.folders, id: \.self) { url in
-                        HStack(spacing: 6) {
-                            Image(systemName: "folder")
-                                .foregroundStyle(.secondary)
-                            Text(url.lastPathComponent)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .help(url.path)
-                            Spacer()
-                            Button {
-                                model.removeFolder(url)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.tertiary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(spacing: 2) {
+                        ForEach(SidebarFilter.allCases) { f in
+                            SidebarFilterRow(
+                                filter: f,
+                                count: model.count(for: f),
+                                isSelected: model.filter == f,
+                                namespace: navNS
+                            ) {
+                                withAnimation(editorialMotion(.spring(duration: 0.24, bounce: 0.14), reduceMotion: reduceMotion)) {
+                                    model.filter = f
+                                }
                             }
-                            .buttonStyle(.plain)
                         }
                     }
-                }
-                Button {
-                    model.pickFolders()
-                } label: {
-                    Label("Add Folder…", systemImage: "folder.badge.plus")
-                }
-                .buttonStyle(.borderless)
-            } header: {
-                Text("Folders")
-            }
 
-            Section("Keep & Skip") {
-                HStack {
-                    Text("Keep in:")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(model.customArchiveRoot.map { "\($0.lastPathComponent)/Keep" } ?? "Source/Keep") {
-                        model.pickArchiveRoot()
+                    EditorialRule(opacity: 0.55)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 12)
+
+                    sidebarSectionHeader("Tools")
+                    SidebarToolRow(
+                        title: "PII Scrubber",
+                        systemImage: "doc.viewfinder",
+                        trailingSystemImage: "arrow.up.forward.square",
+                        tint: EditorialPalette.terracottaText,
+                        helpText: "Open dedicated PDF PII Scrubber window (⇧⌘P)"
+                    ) {
+                        openWindow(id: "pii-scrubber")
                     }
-                    .buttonStyle(.link)
-                    .lineLimit(1)
-                    if model.customArchiveRoot != nil {
+
+                    EditorialRule(opacity: 0.55)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 12)
+
+                    HStack {
+                        sidebarSectionHeader("Folders")
+                        Spacer()
                         Button {
-                            model.clearArchiveRoot()
+                            model.pickFolders()
                         } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2)
+                            Image(systemName: "plus")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(EditorialPalette.mutedText)
+                                .frame(width: 22, height: 22)
+                                .background(Circle().fill(EditorialPalette.subtleFill))
                         }
                         .buttonStyle(.plain)
+                        .padding(.trailing, 8)
+                        .help("Add folder (⌘O)")
+                        .accessibilityLabel("Add folder")
                     }
+
+                    if model.folders.isEmpty {
+                        Text("No folders added yet.")
+                            .font(EditorialType.meta)
+                            .foregroundStyle(EditorialPalette.mutedText.opacity(0.8))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                    } else {
+                        VStack(spacing: 2) {
+                            ForEach(model.folders, id: \.self) { url in
+                                HStack(spacing: 8) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(EditorialPalette.mutedText)
+                                        .frame(width: 16)
+                                    Text(url.lastPathComponent)
+                                        .font(EditorialType.body)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(url.path)
+                                    Spacer()
+                                    Button {
+                                        model.removeFolder(url)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundStyle(EditorialPalette.mutedText.opacity(0.7))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Remove \(url.lastPathComponent)")
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(EditorialPalette.hoverFill)
+                                )
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+
+                    EditorialRule(opacity: 0.55)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 12)
+
+                    sidebarSectionHeader("Keep & Skip")
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Keep in")
+                                .font(EditorialType.meta)
+                                .foregroundStyle(EditorialPalette.mutedText)
+                            Spacer()
+                            Button(model.customArchiveRoot.map { "\($0.lastPathComponent)/Keep" } ?? "Source/Keep") {
+                                model.pickArchiveRoot()
+                            }
+                            .buttonStyle(.plain)
+                            .font(EditorialType.metaStrong)
+                            .foregroundStyle(EditorialPalette.emeraldText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            if model.customArchiveRoot != nil {
+                                Button {
+                                    model.clearArchiveRoot()
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(EditorialPalette.mutedText)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        sidebarCheckbox("Include subfolders", isOn: $model.includeSubfolders) {
+                            model.reload()
+                        }
+
+                        if model.includeSubfolders {
+                            sidebarCheckbox("Skip dev/build folders", isOn: $model.pruneDevDirectories) {
+                                model.reload()
+                            }
+                            .padding(.leading, 18)
+                            .help("Skip node_modules, target, dist, build, DerivedData, Pods, vendor, venv, and similar folders.")
+                        }
+
+                        sidebarCheckbox("Hide .scrubbed files", isOn: $model.hideScrubbed) {
+                            model.reload()
+                        }
+
+                        if model.totalSkippedInLoadedFolders > 0 {
+                            Button("Reset \(model.totalSkippedInLoadedFolders) Skipped") {
+                                model.resetAllSkipped()
+                            }
+                            .buttonStyle(.plain)
+                            .font(EditorialType.metaStrong)
+                            .foregroundStyle(EditorialPalette.terracottaText)
+                            .padding(.top, 2)
+                        }
+
+                        sidebarScanStatus
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.top, 4)
                 }
-                Toggle("Include subfolders", isOn: $model.includeSubfolders)
-                    .font(.caption)
-                    .onChange(of: model.includeSubfolders) { _, _ in model.reload() }
-
-                Toggle("Skip dev/build folders", isOn: $model.pruneDevDirectories)
-                    .font(.caption)
-                    .padding(.leading, 14)
-                    .disabled(!model.includeSubfolders)
-                    .help("Skip node_modules, target, dist, build, DerivedData, Pods, vendor, venv, and similar folders.")
-                    .onChange(of: model.pruneDevDirectories) { _, _ in
-                        if model.includeSubfolders { model.reload() }
-                    }
-
-                Toggle("Hide .scrubbed files", isOn: $model.hideScrubbed)
-                    .font(.caption)
-                    .onChange(of: model.hideScrubbed) { _, _ in model.reload() }
-
-                if model.totalSkippedInLoadedFolders > 0 {
-                    Button("Reset \(model.totalSkippedInLoadedFolders) Skipped") {
-                        model.resetAllSkipped()
-                    }
-                    .font(.caption)
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                }
-
-                sidebarScanStatus
+                .padding(.horizontal, 10)
+                .padding(.bottom, 14)
             }
+
+            EditorialOfflineBadge()
+                .padding(.horizontal, 12)
+                .padding(.bottom, 14)
+                .padding(.top, 6)
         }
-        .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 220, ideal: 245, max: 300)
+        .background(EditorialPalette.sidebarBase.ignoresSafeArea())
+    }
+
+    private func sidebarSectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(EditorialType.metaStrong)
+            .foregroundStyle(EditorialPalette.mutedText.opacity(0.75))
+            .padding(.horizontal, 11)
+            .padding(.bottom, 4)
+    }
+
+    private func sidebarCheckbox(_ title: String, isOn: Binding<Bool>, onChange: @escaping () -> Void) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+            onChange()
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 13))
+                    .foregroundStyle(isOn.wrappedValue ? EditorialPalette.emeraldBright : EditorialPalette.mutedText.opacity(0.75))
+                Text(title)
+                    .font(EditorialType.meta)
+                    .foregroundStyle(isOn.wrappedValue ? .primary : EditorialPalette.mutedText)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn.wrappedValue ? [.isSelected] : [])
     }
 
     // MARK: - Sidebar Scan Status
@@ -186,83 +327,88 @@ struct ContentView: View {
     @ViewBuilder
     private var sidebarScanStatus: some View {
         if model.isDiscovering {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.small)
+                    ProgressView().controlSize(.small)
                     Text("Scanning folders…")
-                        .font(.caption2.weight(.semibold))
+                        .font(EditorialType.metaStrong)
                     Spacer()
                     Button("Stop") { model.stopDiscovery() }
-                        .controlSize(.mini)
+                        .buttonStyle(.plain)
+                        .font(EditorialType.metaStrong)
+                        .foregroundStyle(EditorialPalette.terracottaText)
                 }
                 Text(discoverySummaryText)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
                     .monospacedDigit()
             }
-            .padding(.top, 4)
+            .padding(.top, 6)
         } else if model.isScanning {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 ProgressView(value: Double(model.scannedCount), total: Double(max(1, model.scanTotal)))
+                    .tint(EditorialPalette.emeraldBright)
                 HStack {
-                    Text("Indexing OCR \(model.scannedCount)/\(model.scanTotal)…")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    Text("OCR \(model.scannedCount)/\(model.scanTotal)…")
+                        .font(EditorialType.meta)
+                        .foregroundStyle(EditorialPalette.mutedText)
                         .monospacedDigit()
                     Spacer()
                     Button("Pause") { model.pauseBackgroundScan() }
-                        .controlSize(.mini)
+                        .buttonStyle(.plain)
+                        .font(EditorialType.metaStrong)
+                        .foregroundStyle(EditorialPalette.terracottaText)
                 }
             }
-            .padding(.top, 4)
+            .padding(.top, 6)
         } else if model.isScanPaused && model.unscannedCount > 0 {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 ProgressView(value: Double(model.scannedCount), total: Double(max(1, model.scanTotal)))
+                    .tint(EditorialPalette.mutedText)
                 HStack {
-                    Text("OCR paused (\(model.scannedCount)/\(model.scanTotal))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    Text("Paused \(model.scannedCount)/\(model.scanTotal)")
+                        .font(EditorialType.meta)
+                        .foregroundStyle(EditorialPalette.mutedText)
                         .monospacedDigit()
                     Spacer()
                     Button("Resume") { model.resumeBackgroundScan() }
-                        .controlSize(.mini)
+                        .buttonStyle(.plain)
+                        .font(EditorialType.metaStrong)
+                        .foregroundStyle(EditorialPalette.emeraldText)
                 }
             }
-            .padding(.top, 4)
+            .padding(.top, 6)
         } else if model.isLazyOCRMode && model.unscannedCount > 0 {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("OCR on demand (\(model.scannedCount)/\(model.scanTotal) indexed)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("OCR on demand (\(model.scannedCount)/\(model.scanTotal))")
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
                     .monospacedDigit()
                 if model.isDemandScanning {
                     Text("Scanning visible items…")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .font(EditorialType.meta)
+                        .foregroundStyle(EditorialPalette.mutedText.opacity(0.75))
                 }
-                Button("Scan All Remaining (\(model.unscannedCount))") {
+                EditorialActionPill(title: "Scan All (\(model.unscannedCount))", compact: true) {
                     model.startFullBackgroundScan()
                 }
-                .controlSize(.mini)
             }
-            .padding(.top, 4)
+            .padding(.top, 6)
         } else if model.isDemandScanning {
             HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Scanning visible items…")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                ProgressView().controlSize(.mini)
+                Text("Scanning visible…")
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
             }
-            .padding(.top, 4)
+            .padding(.top, 6)
         }
     }
 
     private var discoverySummaryText: String {
         var parts = [
-            "\(model.discoveredCheckedEntries.formatted()) files checked",
-            "\(model.discoveredFoundImages.formatted()) images found",
+            "\(model.discoveredCheckedEntries.formatted()) files",
+            "\(model.discoveredFoundImages.formatted()) images",
         ]
         if model.discoveredSkippedDirs > 0 {
             parts.append("\(model.discoveredSkippedDirs.formatted()) dev dirs skipped")
@@ -270,84 +416,130 @@ struct ContentView: View {
         return parts.joined(separator: " · ")
     }
 
-    // MARK: - Toolbar
+    // MARK: - Minimal Integrated Top Chrome Bar (matching Pica)
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            Picker("Mode", selection: $model.viewMode) {
-                Label("Queue", systemImage: "rectangle.stack").tag(ViewMode.queue)
-                Label("Grid", systemImage: "square.grid.2x2").tag(ViewMode.grid)
+    private var topChromeBar: some View {
+        HStack(spacing: 10) {
+            if !model.showSidebar {
+                Spacer().frame(width: 62)
             }
-            .pickerStyle(.segmented)
-            .help("Switch between Action Queue and Grid view (⌥Space)")
-        }
 
-        if model.viewMode == .grid {
-            ToolbarItem(placement: .principal) {
+            EditorialCircleIconButton(
+                symbol: "sidebar.left",
+                helpText: model.showSidebar ? "Hide sidebar (⌃⌘S)" : "Show sidebar (⌃⌘S)"
+            ) {
+                withAnimation(editorialMotion(.spring(duration: 0.24, bounce: 0.1), reduceMotion: reduceMotion)) {
+                    model.showSidebar.toggle()
+                }
+            }
+
+            Text(model.filter.label)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            if !model.folders.isEmpty {
+                EditorialSlidingTabs(
+                    options: ViewMode.allCases,
+                    selection: $model.viewMode,
+                    label: { $0 == .queue ? "Queue" : "Grid" },
+                    namespace: modeNS,
+                    idPrefix: "viewMode",
+                    horizontalPadding: 11,
+                    verticalPadding: 4.5
+                )
+            }
+
+            if model.viewMode == .grid && !model.folders.isEmpty {
                 HStack(spacing: 6) {
-                    Image(systemName: "photo.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "photo")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(EditorialPalette.mutedText)
                     Slider(value: $model.thumbnailSize, in: 160...960)
-                        .frame(width: 140)
-                    Image(systemName: "photo.fill")
-                        .font(.body)
-                        .foregroundStyle(.secondary)
+                        .tint(EditorialPalette.emeraldBright)
+                        .frame(width: 110)
+                    Image(systemName: "photo")
+                        .font(.system(size: 13))
+                        .foregroundStyle(EditorialPalette.mutedText)
                 }
                 .help("Thumbnail size (drag right for full-width 1-column previews)")
             }
+
+            Spacer(minLength: 8)
+
+            if !model.folders.isEmpty {
+                EditorialSearchField(
+                    placeholder: "Search filename or OCR…",
+                    text: $model.searchQuery,
+                    focus: $isSearchFocused
+                )
+                .frame(maxWidth: 230)
+
+                if model.viewMode == .grid {
+                    EditorialCircleIconButton(
+                        symbol: "sidebar.right",
+                        active: model.showPreviewPane,
+                        activeTint: AppTheme.slate,
+                        activeForeground: EditorialPalette.slateBright,
+                        helpText: "Toggle inline preview pane"
+                    ) {
+                        model.showPreviewPane.toggle()
+                    }
+
+                    EditorialMenuPill(label: "Select", icon: "checkmark.circle") {
+                        Button("Select All Visible") { model.selectAllVisible() }
+                        Button("Select UI / Chat Screenshots") { model.selectUIChat() }
+                        Button("Clear Selection") { model.clearSelection() }
+                    }
+                }
+
+                EditorialMenuPill(label: model.sortOrder.label, icon: "arrow.up.arrow.down") {
+                    ForEach(SortOrder.allCases) { s in
+                        Button {
+                            model.sortOrder = s
+                        } label: {
+                            HStack {
+                                Text(s.label)
+                                if model.sortOrder == s { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                }
+
+                if model.count(for: .throwaways) > 0 {
+                    EditorialActionPill(
+                        title: "Sweep \(model.count(for: .throwaways))",
+                        icon: "trash.circle",
+                        tint: AppTheme.terracotta.opacity(0.16),
+                        foreground: EditorialPalette.terracottaText,
+                        compact: true
+                    ) {
+                        model.showSweepSheet = true
+                    }
+                    .help("Review and move old UI / Chat screenshots to Trash")
+                }
+
+                EditorialCircleIconButton(
+                    symbol: "arrow.uturn.backward",
+                    disabled: !model.canUndo,
+                    helpText: model.undoTitle
+                ) {
+                    model.undoLastAction()
+                }
+
+                EditorialCircleIconButton(
+                    symbol: "arrow.clockwise",
+                    helpText: "Rescan all images offline (⇧⌘R)"
+                ) {
+                    model.reload(forceRescan: true)
+                }
+            }
         }
-
-        ToolbarItemGroup(placement: .automatic) {
-            if model.viewMode == .grid {
-                Toggle(isOn: $model.showPreviewPane) {
-                    Label("Preview", systemImage: "sidebar.right")
-                }
-                .toggleStyle(.button)
-                .help("Show large preview pane next to grid")
-            }
-
-            Picker("Sort", selection: $model.sortOrder) {
-                ForEach(SortOrder.allCases) { s in
-                    Text(s.label).tag(s)
-                }
-            }
-            .frame(width: 130)
-
-            if model.viewMode == .grid {
-                Menu {
-                    Button("Select All Visible") { model.selectAllVisible() }
-                    Button("Select UI / Chat Screenshots") { model.selectUIChat() }
-                    Button("Clear Selection") { model.clearSelection() }
-                } label: {
-                    Label("Select", systemImage: "checkmark.circle")
-                }
-            }
-
-            if model.count(for: .throwaways) > 0 {
-                Button {
-                    model.showSweepSheet = true
-                } label: {
-                    Label("Sweep \(model.count(for: .throwaways))", systemImage: "trash.circle")
-                }
-                .help("Review and move old UI / Chat screenshots to Trash")
-            }
-
-            Button {
-                model.undoLastAction()
-            } label: {
-                Label("Undo", systemImage: "arrow.uturn.backward")
-            }
-            .disabled(!model.canUndo)
-            .help(model.undoTitle)
-
-            Button {
-                model.reload(forceRescan: true)
-            } label: {
-                Label("Rescan", systemImage: "arrow.clockwise")
-            }
-            .help("Rescan all images offline (⇧⌘R)")
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(EditorialPalette.canvasBase.opacity(0.88))
+        .overlay(alignment: .bottom) {
+            EditorialRule(opacity: 0.7)
         }
     }
 
@@ -390,38 +582,42 @@ struct ContentView: View {
     private var throwawaysBanner: some View {
         if model.filter == .throwaways {
             HStack(spacing: 10) {
-                Image(systemName: "trash.circle")
-                    .foregroundStyle(.secondary)
-                Text("macOS screenshots classified as UI / Chat and untouched older than:")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Picker("Older than", selection: $model.throwawayAgeThreshold) {
+                EditorialIconTile(symbol: "trash.circle", tint: EditorialPalette.terracottaText, size: 28)
+                Text("macOS UI / Chat screenshots untouched older than:")
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
+                EditorialMenuPill(label: model.throwawayAgeThreshold.label) {
                     ForEach(ThrowawayAgeThreshold.allCases) { threshold in
-                        Text(threshold.label).tag(threshold)
+                        Button {
+                            model.throwawayAgeThreshold = threshold
+                        } label: {
+                            HStack {
+                                Text(threshold.label)
+                                if model.throwawayAgeThreshold == threshold { Image(systemName: "checkmark") }
+                            }
+                        }
                     }
                 }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 100)
                 Spacer()
                 if model.unscannedCount > 0 {
-                    Button("Scan All (\(model.unscannedCount))") {
+                    EditorialActionPill(title: "Scan All (\(model.unscannedCount))", compact: true) {
                         model.startFullBackgroundScan()
                     }
-                    .controlSize(.small)
                 }
-                Button(role: .destructive) {
+                EditorialActionPill(
+                    title: "Sweep \(model.count(for: .throwaways))…",
+                    icon: "trash",
+                    tint: AppTheme.terracotta,
+                    compact: true,
+                    disabled: model.count(for: .throwaways) == 0
+                ) {
                     model.showSweepSheet = true
-                } label: {
-                    Label("Sweep \(model.count(for: .throwaways))…", systemImage: "trash")
                 }
-                .controlSize(.small)
-                .disabled(model.count(for: .throwaways) == 0)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(.bar)
-            Divider()
+            .padding(.horizontal, 18)
+            .padding(.vertical, 9)
+            .background(EditorialPalette.sidebarBase.opacity(0.65))
+            .overlay(alignment: .bottom) { EditorialRule(opacity: 0.7) }
         }
     }
 
@@ -430,90 +626,86 @@ struct ContentView: View {
         if !model.debouncedSearchQuery.isEmpty && model.isLazyOCRMode && model.unscannedCount > 0 {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(EditorialPalette.mutedText)
                 Text("Matching filenames + \(model.scannedCount.formatted()) indexed images (\(model.unscannedCount.formatted()) not yet OCR'd).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
                 Spacer()
-                Button("Scan All") {
+                EditorialActionPill(title: "Scan All", compact: true) {
                     model.startFullBackgroundScan()
                 }
-                .controlSize(.small)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(.bar)
-            Divider()
+            .padding(.horizontal, 18)
+            .padding(.vertical, 8)
+            .background(EditorialPalette.sidebarBase.opacity(0.55))
+            .overlay(alignment: .bottom) { EditorialRule(opacity: 0.65) }
         } else if model.isLazyOCRMode && !model.dismissedLargeFolderBanner && model.unscannedCount > 0 && !model.isScanning {
             HStack(spacing: 10) {
                 Image(systemName: "bolt.shield")
-                    .foregroundStyle(.secondary)
-                Text("OCR runs on demand for the current image and next \(AppModel.queueOCRLookahead) — no background indexing.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(EditorialPalette.emeraldText)
+                Text("OCR runs on demand for the current image and next \(AppModel.queueOCRLookahead) — zero background indexing.")
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
                 Spacer()
-                Button("Scan All") {
+                EditorialActionPill(title: "Scan All", compact: true) {
                     model.startFullBackgroundScan()
                 }
-                .controlSize(.small)
                 Button {
                     model.dismissedLargeFolderBanner = true
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(EditorialPalette.mutedText)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss banner")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(.bar)
-            Divider()
+            .padding(.horizontal, 18)
+            .padding(.vertical, 8)
+            .background(EditorialPalette.sidebarBase.opacity(0.55))
+            .overlay(alignment: .bottom) { EditorialRule(opacity: 0.65) }
         }
     }
 
     private var discoveringState: some View {
-        VStack(spacing: 14) {
-            ProgressView()
-                .controlSize(.large)
+        VStack(spacing: 16) {
+            ProgressView().controlSize(.large)
             Text("Scanning folders…")
-                .font(.title3.weight(.semibold))
+                .font(.system(size: 22, weight: .semibold, design: .rounded))
             Text(discoverySummaryText)
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(EditorialType.body)
+                .foregroundStyle(EditorialPalette.mutedText)
                 .monospacedDigit()
-            Button("Stop Scanning") {
+            EditorialActionPill(title: "Stop Scanning") {
                 model.stopDiscovery()
             }
-            .controlSize(.regular)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var noSearchResultsState: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 46, weight: .light))
-                .foregroundStyle(.secondary)
+        VStack(spacing: 16) {
+            EditorialIconTile(symbol: "magnifyingglass", tint: EditorialPalette.mutedText, size: 58)
             Text("No matching images")
-                .font(.title2.weight(.semibold))
+                .font(.system(size: 24, weight: .semibold, design: .rounded))
             Text(model.isLazyOCRMode && model.unscannedCount > 0
                 ? "No matches among filenames or \(model.scannedCount.formatted()) indexed images. \(model.unscannedCount.formatted()) images haven't been OCR'd yet."
                 : "Try a different filename or OCR keyword.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(EditorialType.body)
+                .foregroundStyle(EditorialPalette.mutedText)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 440)
             HStack(spacing: 10) {
-                Button("Clear Search") {
+                EditorialActionPill(title: "Clear Search") {
                     model.clearSearch()
                 }
                 if model.isLazyOCRMode && model.unscannedCount > 0 {
-                    Button("Scan All Remaining") {
+                    EditorialActionPill(title: "Scan All Remaining", tint: AppTheme.emerald) {
                         model.startFullBackgroundScan()
                     }
-                    .buttonStyle(.borderedProminent)
                 }
             }
         }
@@ -528,21 +720,24 @@ struct ContentView: View {
             case .skipped: return "forward.end"
             case .screenshots: return "camera.viewfinder"
             case .throwaways: return "trash.circle"
-            default: return "checkmark.circle"
+            default: return "checkmark"
             }
         }()
+        let tint: Color = (model.filter == .skipped || model.filter == .screenshots)
+            ? EditorialPalette.mutedText
+            : EditorialPalette.emeraldText
         let title: String = {
             switch model.filter {
-            case .skipped: return "No Skipped Images"
-            case .screenshots: return "No Screenshots Found"
-            case .throwaways: return "No Throwaway Screenshots"
-            default: return "Queue Clear"
+            case .skipped: return "No skipped images"
+            case .screenshots: return "No screenshots found"
+            case .throwaways: return "No throwaways"
+            default: return "Queue clear"
             }
         }()
         let message: String = {
             switch model.filter {
             case .skipped:
-                return "Images you permanently skip from the queue will show up here so you can revisit them anytime."
+                return "Images you permanently skip from the queue appear here so you can revisit them anytime."
             case .screenshots:
                 return "No images in the current folders carry macOS screenshot metadata (kMDItemIsScreenCapture)."
             case .throwaways:
@@ -555,69 +750,95 @@ struct ContentView: View {
                 return "Everything in this view has been handled\(skippedCount > 0 ? " (\(skippedCount) skipped permanently)" : "")."
             }
         }()
-        return VStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.system(size: 52, weight: .light))
-                .foregroundStyle(model.filter == .skipped || model.filter == .screenshots ? Color.secondary : Color.green)
-            Text(title)
-                .font(.title2.weight(.semibold))
-            Text(message)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
-            HStack(spacing: 10) {
-                if model.filter == .throwaways && model.unscannedCount > 0 {
-                    Button("Scan All Remaining") {
-                        model.startFullBackgroundScan()
+        return ZStack {
+            EditorialCanvas(primaryGlow: AppTheme.emerald, secondaryGlow: AppTheme.slate, glowX: 0.5)
+            VStack(spacing: 16) {
+                EditorialIconTile(symbol: icon, tint: tint, size: 60)
+                Text(title)
+                    .font(.system(size: 28, weight: .semibold, design: .rounded))
+                    .tracking(-0.5)
+                Text(message)
+                    .font(EditorialType.body)
+                    .foregroundStyle(EditorialPalette.mutedText)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 440)
+                HStack(spacing: 10) {
+                    if model.filter == .throwaways && model.unscannedCount > 0 {
+                        EditorialActionPill(title: "Scan All Remaining", tint: AppTheme.emerald) {
+                            model.startFullBackgroundScan()
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                }
-                if skippedCount > 0 && model.filter != .skipped {
-                    Button("Review Skipped (\(skippedCount))") {
-                        model.filter = .skipped
+                    if skippedCount > 0 && model.filter != .skipped {
+                        EditorialActionPill(title: "Review Skipped (\(skippedCount))") {
+                            model.filter = .skipped
+                        }
+                        EditorialActionPill(title: "Reset Skipped") {
+                            model.resetAllSkipped()
+                        }
                     }
-                    Button("Reset Skipped") {
-                        model.resetAllSkipped()
+                    if model.filter != .all {
+                        EditorialActionPill(title: "Back to Queue") { model.filter = .all }
+                    }
+                    EditorialActionPill(title: "Add Folder…", icon: "folder.badge.plus", tint: AppTheme.emerald) {
+                        model.pickFolders()
                     }
                 }
-                if model.filter != .all {
-                    Button("Back to Queue") { model.filter = .all }
-                }
-                Button("Add Folder…") { model.pickFolders() }
-                    .buttonStyle(.borderedProminent)
             }
+            .padding(40)
         }
-        .padding(40)
     }
 
     private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "viewfinder.circle")
-                .font(.system(size: 56, weight: .light))
-                .foregroundStyle(.secondary)
-            Text("Pick a screenshot folder to start your queue")
-                .font(.title2.weight(.semibold))
-            Text("Kerb auto-selects one full-size image at a time, runs offline Vision OCR to flag receipts, statements, and PII, and lets you file, scrub, trash, or permanently skip each one.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 480)
-            HStack(spacing: 12) {
-                Button("Add Folder…") { model.pickFolders() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                Button("Use Downloads") {
-                    model.addFolders([FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")])
+        ZStack {
+            EditorialCanvas(
+                primaryGlow: AppTheme.emerald,
+                secondaryGlow: AppTheme.terracotta,
+                glowX: 0.5
+            )
+
+            VStack(spacing: 22) {
+                EditorialIconTile(symbol: "viewfinder", tint: EditorialPalette.emeraldText, size: 68)
+
+                VStack(spacing: 8) {
+                    Text("Your screenshots stay on this Mac.")
+                        .font(.system(size: EditorialType.heroTitle, weight: .semibold, design: .rounded))
+                        .tracking(-0.6)
+                    Text("Drop a folder to triage screenshots one at a time, run offline Vision OCR to spot receipts & PII,\nor drop a PDF straight into the PII Scrubber.")
+                        .font(.system(size: 14))
+                        .foregroundStyle(EditorialPalette.mutedText)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 490)
                 }
-                .controlSize(.large)
-                Button("Use Desktop") {
-                    model.addFolders([FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")])
+
+                HStack(spacing: 10) {
+                    EditorialActionPill(title: "Add Folder…", icon: "folder.badge.plus", tint: AppTheme.emerald) {
+                        model.pickFolders()
+                    }
+                    EditorialActionPill(title: "Downloads", icon: "arrow.down.circle") {
+                        model.addFolders([FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")])
+                    }
+                    EditorialActionPill(title: "Desktop", icon: "desktopcomputer") {
+                        model.addFolders([FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")])
+                    }
+                    EditorialActionPill(title: "Scrub a PDF…", icon: "doc.viewfinder") {
+                        openWindow(id: "pii-scrubber")
+                    }
                 }
-                .controlSize(.large)
+                .padding(.top, 2)
+
+                HStack(spacing: 14) {
+                    Label("100% offline Vision OCR", systemImage: "wifi.slash")
+                    EditorialDot()
+                    Label("Zero dependencies", systemImage: "shippingbox")
+                    EditorialDot()
+                    Label("Local PII redaction", systemImage: "lock.shield")
+                }
+                .font(EditorialType.meta)
+                .foregroundStyle(EditorialPalette.mutedText)
+                .padding(.top, 6)
             }
+            .padding(44)
         }
-        .padding(40)
     }
 
     private func gridView(_ visible: [ImageItem]) -> some View {
@@ -625,25 +846,27 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 if !model.selection.isEmpty {
                     batchActionBar
-                    Divider()
+                    EditorialRule(opacity: 0.7)
                 }
 
                 ScrollView {
                     if model.thumbnailSize >= 760 {
-                        LazyVStack(spacing: 24) {
+                        LazyVStack(spacing: 26) {
                             gridTiles(visible, effectiveSize: model.thumbnailSize, singleColumn: true)
                         }
-                        .padding(20)
+                        .padding(24)
                     } else {
-                        let columns = [GridItem(.adaptive(minimum: model.thumbnailSize, maximum: model.thumbnailSize + 140), spacing: 18)]
-                        LazyVGrid(columns: columns, spacing: 20) {
+                        let columns = [GridItem(.adaptive(minimum: model.thumbnailSize, maximum: model.thumbnailSize + 140), spacing: 20)]
+                        LazyVGrid(columns: columns, spacing: 22) {
                             gridTiles(visible, effectiveSize: model.thumbnailSize, singleColumn: false)
                         }
-                        .padding(20)
+                        .padding(24)
                     }
                 }
+                .scrollEdgeEffectStyle(.soft, for: .top)
             }
             .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
+            .background(EditorialPalette.canvasBase)
 
             if model.showPreviewPane, let previewItem = model.activeOrFirstSelected {
                 InlinePreviewPane(item: previewItem)
@@ -722,15 +945,14 @@ struct ContentView: View {
     private var batchActionBar: some View {
         HStack(spacing: 10) {
             Text("\(model.selection.count) selected")
-                .font(.callout.weight(.semibold))
+                .font(EditorialType.control)
+                .monospacedDigit()
             Spacer()
-            Button {
+            EditorialActionPill(title: "Keep", icon: FilingDestination.keep.systemImage, tint: AppTheme.emerald, compact: true) {
                 model.keepActiveOrSelected()
-            } label: {
-                Label("Keep", systemImage: FilingDestination.keep.systemImage)
             }
             if !model.customMoveDestinations.isEmpty {
-                Menu("Move to…") {
+                EditorialMenuPill(label: "Move to…", icon: "folder") {
                     ForEach(model.customMoveDestinations, id: \.self) { folder in
                         Button(folder) {
                             model.fileActiveOrSelected(intoFolderNamed: folder)
@@ -739,30 +961,27 @@ struct ContentView: View {
                 }
             }
             if model.filter != .skipped {
-                Button {
+                EditorialActionPill(title: "Skip", icon: "forward.end", compact: true) {
                     model.skipActiveOrSelected()
-                } label: {
-                    Label("Skip", systemImage: "forward.end")
                 }
             }
             if model.selection.count == 1 {
-                Button {
+                EditorialActionPill(title: "Scrub PII", icon: "shield.lefthalf.filled", compact: true) {
                     model.openScrubSheet()
-                } label: {
-                    Label("Scrub PII", systemImage: "shield.lefthalf.filled")
                 }
             }
-            Button(role: .destructive) {
+            EditorialActionPill(title: "Trash", icon: "trash", tint: AppTheme.terracotta, compact: true) {
                 model.trashActiveOrSelected()
-            } label: {
-                Label("Trash", systemImage: "trash")
             }
             Button("Clear") { model.clearSelection() }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
+                .font(EditorialType.controlRegular)
+                .foregroundStyle(EditorialPalette.mutedText)
+                .padding(.leading, 4)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 9)
+        .background(EditorialPalette.sidebarBase.opacity(0.75))
     }
 
     private func handleTileClick(_ item: ImageItem, in visible: [ImageItem]) {
@@ -795,11 +1014,130 @@ struct ContentView: View {
                 guard let urlData = data as? Data,
                       let url = URL(dataRepresentation: urlData, relativeTo: nil) else { return }
                 Task { @MainActor in
-                    model.addFolders([url])
+                    if PDFPIIScrubber.isPDF(url: url) {
+                        pdfScrubModel.loadPDF(url: url)
+                        openWindow(id: "pii-scrubber")
+                    } else {
+                        model.addFolders([url])
+                    }
                 }
             }
         }
         return true
+    }
+}
+
+// MARK: - Sidebar Row Primitives (matching Pica)
+
+private struct SidebarFilterRow: View {
+    let filter: SidebarFilter
+    let count: Int
+    let isSelected: Bool
+    let namespace: Namespace.ID
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: filter.systemImage)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? activeAccent : EditorialPalette.mutedText)
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+
+                Text(filter.label)
+                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? .primary : EditorialPalette.mutedText)
+                    .lineLimit(1)
+
+                Spacer()
+
+                if filter == .hasPII && count > 0 {
+                    Text("\(count)")
+                        .font(EditorialType.badge.weight(.semibold))
+                        .monospacedDigit()
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(AppTheme.terracotta.opacity(0.18)))
+                        .foregroundStyle(EditorialPalette.terracottaText)
+                } else {
+                    Text("\(count)")
+                        .font(EditorialType.meta)
+                        .monospacedDigit()
+                        .foregroundStyle(EditorialPalette.mutedText.opacity(count == 0 ? 0.55 : 0.9))
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(EditorialPalette.subtleFill.opacity(1.8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(EditorialPalette.hairline, lineWidth: 0.6)
+                        )
+                        .matchedGeometryEffect(id: "sidebarSelection", in: namespace)
+                } else if isHovered {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(EditorialPalette.hoverFill)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    private var activeAccent: Color {
+        switch filter {
+        case .hasPII, .throwaways: return EditorialPalette.terracottaText
+        case .all, .financial: return EditorialPalette.emeraldText
+        case .screenshots, .uiChat, .document: return EditorialPalette.slateBright
+        case .image, .unscanned, .skipped: return EditorialPalette.mutedText
+        }
+    }
+}
+
+private struct SidebarToolRow: View {
+    let title: String
+    let systemImage: String
+    let trailingSystemImage: String
+    let tint: Color
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isHovered ? tint : EditorialPalette.mutedText)
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(isHovered ? .primary : EditorialPalette.mutedText)
+                Spacer()
+                Image(systemName: trailingSystemImage)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(EditorialPalette.mutedText.opacity(0.75))
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7.5)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isHovered ? EditorialPalette.hoverFill.opacity(1.5) : .clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(helpText)
     }
 }
 
@@ -824,15 +1162,17 @@ struct ActionQueueView: View {
         HSplitView {
             VStack(spacing: 0) {
                 queueHeader
-                Divider()
+                EditorialRule(opacity: 0.7)
                 canvas
-                Divider()
+                EditorialRule(opacity: 0.7)
                 actionBar
             }
             .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
+            .background(EditorialPalette.canvasBase)
 
             inspector
-                .frame(minWidth: 250, idealWidth: 280, maxWidth: 340)
+                .frame(minWidth: 268, idealWidth: 296, maxWidth: 360)
+                .background(EditorialPalette.sidebarBase.opacity(0.55))
         }
         .focusable()
         .focusEffectDisabled()
@@ -907,66 +1247,69 @@ struct ActionQueueView: View {
         let totalProgress = max(1, remainingCount + model.sessionHandledCount)
         let skipped = model.totalSkippedInLoadedFolders
         return HStack(spacing: 12) {
-            Text(model.filter == .skipped ? "Skipped Review" : "Action Queue")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-
             Text("\(remainingCount) remaining")
-                .font(.caption.weight(.semibold))
+                .font(.system(size: 13.5, weight: .semibold, design: .rounded))
                 .monospacedDigit()
 
             if model.sessionHandledCount > 0 {
-                Text("· \(model.sessionHandledCount) done this session")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                EditorialDot()
+                Text("\(model.sessionHandledCount) done")
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
                     .monospacedDigit()
             }
 
             if skipped > 0 {
-                Text("· \(skipped) skipped")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                EditorialDot()
+                Text("\(skipped) skipped")
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
                     .monospacedDigit()
             }
 
             ProgressView(value: Double(model.sessionHandledCount), total: Double(totalProgress))
-                .frame(maxWidth: 180)
+                .tint(EditorialPalette.emeraldBright)
+                .frame(maxWidth: 160)
 
             Spacer()
 
-            Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }
-                .controlSize(.small)
-
-            Button {
-                showAddAction = true
-            } label: {
-                Label("Subfolders…", systemImage: "folder.badge.plus")
+            EditorialActionPill(title: actualSize ? "Fit" : "100%", compact: true) {
+                actualSize.toggle()
             }
-            .controlSize(.small)
+
+            EditorialActionPill(title: "Subfolders…", icon: "folder.badge.plus", compact: true) {
+                showAddAction = true
+            }
             .popover(isPresented: $showAddAction) {
                 customActionsPopover
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.bar)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 9)
+        .background(EditorialPalette.canvasBase.opacity(0.85))
     }
 
     private var canvas: some View {
         ZStack {
-            Color(nsColor: .underPageBackgroundColor)
+            EditorialPalette.mediaWell
 
             if let cg = fullImage {
                 if actualSize {
                     ScrollView([.horizontal, .vertical]) {
                         Image(decorative: cg, scale: 1.0)
-                            .padding(20)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .padding(24)
                     }
                 } else {
                     Image(decorative: cg, scale: 1.0)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                        .padding(16)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(EditorialPalette.hairline, lineWidth: 0.75)
+                        )
+                        .padding(20)
                 }
             } else {
                 ProgressView()
@@ -978,21 +1321,21 @@ struct ActionQueueView: View {
 
     private var actionBar: some View {
         HStack(spacing: 10) {
-            Button { model.step(by: -1) } label: {
-                Image(systemName: "chevron.left")
+            EditorialCircleIconButton(symbol: "chevron.left", helpText: "Previous (←)") {
+                model.step(by: -1)
             }
-            .help("Previous (←)")
 
-            Button {
+            EditorialActionPill(
+                title: "Keep (K)",
+                icon: FilingDestination.keep.systemImage,
+                tint: AppTheme.emerald
+            ) {
                 model.keepActiveOrSelected()
-            } label: {
-                Label("Keep (K)", systemImage: FilingDestination.keep.systemImage)
             }
-            .buttonStyle(.borderedProminent)
             .help("Move to Keep/ and advance (K or ⌘K)")
 
             if !model.customMoveDestinations.isEmpty {
-                Menu {
+                EditorialMenuPill(label: "Move to…", icon: "folder") {
                     ForEach(model.customMoveDestinations, id: \.self) { folder in
                         Button(folder) {
                             model.fileActiveOrSelected(intoFolderNamed: folder)
@@ -1002,87 +1345,92 @@ struct ActionQueueView: View {
                     Button("Manage Subfolders…") {
                         showAddAction = true
                     }
-                } label: {
-                    Label("Move to…", systemImage: "folder")
                 }
             }
 
-            Divider()
-                .frame(height: 18)
+            Rectangle()
+                .fill(EditorialPalette.hairline)
+                .frame(width: 1, height: 18)
+                .padding(.horizontal, 2)
 
-            Button {
+            EditorialActionPill(title: "Scrub PII (S)", icon: "shield.lefthalf.filled") {
                 model.openScrubSheet()
-            } label: {
-                Label("Scrub PII (S)", systemImage: "shield.lefthalf.filled")
             }
             .help("Side action: redact PII and strip metadata")
 
             Spacer(minLength: 4)
 
             if model.isSkipped(item) {
-                Button {
+                EditorialActionPill(title: "Un-skip", icon: "arrow.uturn.left") {
                     model.unskip(item)
-                } label: {
-                    Label("Un-skip", systemImage: "arrow.uturn.left")
                 }
             } else {
-                Button {
+                EditorialActionPill(title: "Skip (Space)", icon: "forward.end.fill") {
                     model.skipActiveOrSelected()
-                } label: {
-                    Label("Skip (Space)", systemImage: "forward.end.fill")
                 }
                 .help("Leave file in place and permanently hide from Queue")
             }
 
-            Button(role: .destructive) {
+            EditorialActionPill(title: "Trash (⌫)", icon: "trash", tint: AppTheme.terracotta) {
                 model.trashActiveOrSelected()
-            } label: {
-                Label("Trash (⌫)", systemImage: "trash")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 11)
+        .background(EditorialPalette.canvasBase.opacity(0.92))
     }
 
     private var customActionsPopover: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             Text("Optional Subfolders")
-                .font(.headline)
-            Text("By default Keep moves photos to Keep/ (ready for Capacities). Add extra subfolders here if you want a one-off Move to… option.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(EditorialType.sectionTitle)
+            Text("By default Keep moves photos to Keep/. Add extra subfolders here if you want a one-off Move to… option.")
+                .font(EditorialType.meta)
+                .foregroundStyle(EditorialPalette.mutedText)
 
-            HStack {
+            HStack(spacing: 8) {
                 TextField("e.g. Taxes, Medical, Work", text: $newActionName)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .font(EditorialType.body)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(EditorialPalette.subtleFill))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(EditorialPalette.hairline, lineWidth: 0.75))
                     .onSubmit { addNewAction() }
-                Button("Add") { addNewAction() }
-                    .disabled(newActionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                EditorialActionPill(
+                    title: "Add",
+                    tint: AppTheme.emerald,
+                    compact: true,
+                    disabled: newActionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ) {
+                    addNewAction()
+                }
             }
 
             if !model.customDestinations.isEmpty {
-                Divider()
-                ForEach(model.customDestinations, id: \.self) { name in
-                    HStack {
-                        Label(name, systemImage: "folder.fill")
-                            .font(.callout)
-                        Spacer()
-                        Button {
-                            model.removeCustomDestination(name)
-                        } label: {
-                            Image(systemName: "trash")
-                                .foregroundStyle(.secondary)
+                EditorialRule()
+                VStack(spacing: 6) {
+                    ForEach(model.customDestinations, id: \.self) { name in
+                        HStack {
+                            Label(name, systemImage: "folder.fill")
+                                .font(EditorialType.body)
+                            Spacer()
+                            Button {
+                                model.removeCustomDestination(name)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(EditorialPalette.mutedText)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
         }
-        .padding(16)
-        .frame(width: 300)
+        .padding(18)
+        .frame(width: 310)
+        .background(EditorialPalette.canvasBase)
     }
 
     private func addNewAction() {
@@ -1092,75 +1440,84 @@ struct ActionQueueView: View {
 
     private var inspector: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 16) {
                 Text(item.fileName)
-                    .font(.headline)
+                    .font(EditorialType.sectionTitle)
                     .textSelection(.enabled)
 
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
                     GridRow {
-                        Text("Size").foregroundStyle(.secondary)
-                        Text(Formatting.fileSize(item.fileSize))
+                        Text("Size").foregroundStyle(EditorialPalette.mutedText)
+                        Text(Formatting.fileSize(item.fileSize)).monospacedDigit()
                     }
                     if let scan = item.scan {
                         GridRow {
-                            Text("Dimensions").foregroundStyle(.secondary)
-                            Text("\(scan.pixelWidth) × \(scan.pixelHeight)")
+                            Text("Dimensions").foregroundStyle(EditorialPalette.mutedText)
+                            Text("\(scan.pixelWidth) × \(scan.pixelHeight)").monospacedDigit()
                         }
                         GridRow {
-                            Text("Bucket").foregroundStyle(.secondary)
-                            Label(scan.bucket.label, systemImage: scan.bucket.systemImage)
+                            Text("Bucket").foregroundStyle(EditorialPalette.mutedText)
+                            let accent = EditorialPalette.bucketAccent(scan.bucket)
+                            EditorialBadgePill(text: scan.bucket.label, tint: accent.bg, textColor: accent.text)
                         }
                     }
                     GridRow {
-                        Text("Source").foregroundStyle(.secondary)
+                        Text("Source").foregroundStyle(EditorialPalette.mutedText)
                         Label(
                             item.isScreenCapture ? "Screenshot" : "Image file",
                             systemImage: item.isScreenCapture ? "camera.viewfinder" : "photo"
                         )
                     }
                     GridRow {
-                        Text("Modified").foregroundStyle(.secondary)
+                        Text("Modified").foregroundStyle(EditorialPalette.mutedText)
                         Text(Formatting.date(item.modifiedAt))
                     }
                 }
-                .font(.caption)
+                .font(EditorialType.meta)
 
-                Divider()
+                EditorialRule()
 
                 if let scan = item.scan {
                     let suggestions = model.nameSuggestions(for: item)
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text(scan.imageLabels?.isEmpty == false && scan.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).count < 20
                              ? "Suggested Name (Scene)"
                              : "Suggested Name (OCR)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .font(EditorialType.metaStrong)
+                            .foregroundStyle(EditorialPalette.mutedText)
+
                         TextField("Filename", text: $draftStem)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
+                            .textFieldStyle(.plain)
+                            .font(EditorialType.mono)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(EditorialPalette.subtleFill))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(EditorialPalette.hairline, lineWidth: 0.75))
                             .focused($isRenameFocused)
                             .onSubmit {
                                 model.renameItem(item, toStem: draftStem)
                                 isRenameFocused = false
                                 isFocused = true
                             }
+
                         if suggestions.count > 1 {
                             ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 4) {
+                                HStack(spacing: 5) {
                                     ForEach(suggestions) { suggestion in
+                                        let active = draftStem == suggestion.stem
                                         Button {
                                             draftStem = suggestion.stem
                                         } label: {
                                             Text(suggestion.label)
-                                                .font(.caption2.weight(.medium))
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 2)
+                                                .font(EditorialType.badge)
+                                                .foregroundStyle(active ? EditorialPalette.emeraldText : EditorialPalette.mutedText)
+                                                .padding(.horizontal, 9)
+                                                .padding(.vertical, 3)
                                                 .background(
-                                                    Capsule()
-                                                        .fill(draftStem == suggestion.stem
-                                                              ? Color.accentColor.opacity(0.2)
-                                                              : Color.secondary.opacity(0.12))
+                                                    Capsule().fill(active ? AppTheme.emerald.opacity(0.16) : EditorialPalette.subtleFill)
+                                                )
+                                                .overlay(
+                                                    Capsule().strokeBorder(active ? AppTheme.emerald.opacity(0.35) : EditorialPalette.hairline, lineWidth: 0.6)
                                                 )
                                         }
                                         .buttonStyle(.plain)
@@ -1169,14 +1526,18 @@ struct ActionQueueView: View {
                                 }
                             }
                         }
+
                         HStack(spacing: 6) {
-                            Button("Rename") {
+                            EditorialActionPill(
+                                title: "Rename",
+                                tint: AppTheme.emerald,
+                                compact: true,
+                                disabled: draftStem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftStem == item.stem
+                            ) {
                                 model.renameItem(item, toStem: draftStem)
                                 isRenameFocused = false
                                 isFocused = true
                             }
-                            .controlSize(.small)
-                            .disabled(draftStem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draftStem == item.stem)
 
                             if model.isOnDeviceAIAvailable {
                                 Button {
@@ -1191,13 +1552,23 @@ struct ActionQueueView: View {
                                         isGeneratingAIName = false
                                     }
                                 } label: {
-                                    if isGeneratingAIName {
-                                        ProgressView().controlSize(.mini)
-                                    } else {
-                                        Label("AI", systemImage: "sparkles")
+                                    HStack(spacing: 5) {
+                                        if isGeneratingAIName {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "sparkles")
+                                                .font(.system(size: 11, weight: .semibold))
+                                            Text("AI")
+                                                .font(EditorialType.control)
+                                        }
                                     }
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5.5)
+                                    .background(Capsule().fill(EditorialPalette.subtleFill))
+                                    .overlay(Capsule().strokeBorder(EditorialPalette.hairline, lineWidth: 0.75))
                                 }
-                                .controlSize(.small)
+                                .buttonStyle(.plain)
                                 .disabled(isGeneratingAIName)
                                 .help("Suggest name with Apple's on-device model (100% offline)")
                             }
@@ -1205,84 +1576,87 @@ struct ActionQueueView: View {
                             Button("Reset") {
                                 draftStem = model.suggestedStem(for: item)
                             }
-                            .controlSize(.small)
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.plain)
+                            .font(EditorialType.controlRegular)
+                            .foregroundStyle(EditorialPalette.mutedText)
+                            .padding(.leading, 2)
                         }
                     }
 
-                    Divider()
+                    EditorialRule()
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 7) {
                         Text("Detected PII")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .font(EditorialType.metaStrong)
+                            .foregroundStyle(EditorialPalette.mutedText)
                         if scan.hasPII {
-                            Text(scan.piiSummary)
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                            Text("Counts only — press S to preview and redact (or scrub & file in one step).")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            EditorialBadgePill(text: scan.piiSummary, tint: AppTheme.terracotta, textColor: EditorialPalette.terracottaText)
+                            Text("Press S to preview and redact (or scrub & file in one step).")
+                                .font(EditorialType.meta)
+                                .foregroundStyle(EditorialPalette.mutedText)
                         } else {
-                            Label("No PII detected offline", systemImage: "checkmark.circle")
-                                .font(.caption)
-                                .foregroundStyle(.green)
+                            Label("No PII detected offline", systemImage: "checkmark.circle.fill")
+                                .font(EditorialType.metaStrong)
+                                .foregroundStyle(EditorialPalette.emeraldText)
                         }
                     }
 
-                    Divider()
+                    EditorialRule()
 
-                    DisclosureGroup("OCR Text Preview", isExpanded: $showOCR) {
+                    DisclosureGroup(isExpanded: $showOCR) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(scan.ocrText.isEmpty ? "(No readable text)" : scan.ocrText)
-                                .font(.system(size: 11, design: .monospaced))
+                                .font(EditorialType.mono)
+                                .foregroundStyle(.primary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(EditorialPalette.subtleFill))
                             if !scan.ocrText.isEmpty {
-                                Button("Copy OCR Text") { model.copyOCRText(item) }
-                                    .controlSize(.small)
+                                EditorialActionPill(title: "Copy OCR Text", icon: "doc.on.doc", compact: true) {
+                                    model.copyOCRText(item)
+                                }
                             }
                         }
-                        .padding(.top, 6)
+                        .padding(.top, 8)
+                    } label: {
+                        Text("OCR Text Preview")
+                            .font(EditorialType.metaStrong)
+                            .foregroundStyle(EditorialPalette.mutedText)
                     }
-                    .font(.caption.weight(.semibold))
                 } else {
                     if model.isOCRInFlight(item.url) {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
                             Text("Scanning with Vision OCR…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(EditorialType.meta)
+                                .foregroundStyle(EditorialPalette.mutedText)
                         }
                     } else {
                         HStack(spacing: 8) {
                             Text("Not yet scanned")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(EditorialType.meta)
+                                .foregroundStyle(EditorialPalette.mutedText)
                             Spacer()
-                            Button("Scan Now") {
+                            EditorialActionPill(title: "Scan Now", compact: true) {
                                 model.requestOnDemandOCR(for: [item.url], urgent: true)
                             }
-                            .controlSize(.small)
                         }
                     }
                 }
 
-                Divider()
+                EditorialRule()
 
-                Button {
+                EditorialActionPill(title: "Reveal in Finder (O)", icon: "arrow.up.right.square", compact: true) {
                     model.revealInFinder()
-                } label: {
-                    Label("Reveal in Finder (O)", systemImage: "arrow.up.right.square")
                 }
-                .controlSize(.small)
 
-                Text("Keys: K keep · Space skip permanently · ⌫ trash · S scrub PII · O Finder · ←/→ browse · G grid · ⌘Z undo")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 6)
+                Text("Keys: K keep · Space skip · ⌫ trash · S scrub · O Finder · ←/→ browse · G grid · ⌘Z undo")
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText.opacity(0.8))
+                    .padding(.top, 4)
             }
-            .padding(16)
+            .padding(18)
         }
     }
 }
@@ -1301,51 +1675,54 @@ struct InlinePreviewPane: View {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.fileName)
-                        .font(.subheadline.weight(.semibold))
+                        .font(EditorialType.rowTitle)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     HStack(spacing: 6) {
                         Text(Formatting.fileSize(item.fileSize))
                         if let scan = item.scan {
-                            Text("·")
+                            EditorialDot()
                             Text("\(scan.pixelWidth)×\(scan.pixelHeight)")
-                            Text("·")
+                            EditorialDot()
                             Text(scan.bucket.label)
                             if scan.hasPII {
-                                Text("·")
+                                EditorialDot()
                                 Text("PII \(scan.totalPIICount)")
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(EditorialPalette.terracottaText)
                             }
                         }
                     }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(EditorialType.meta)
+                    .foregroundStyle(EditorialPalette.mutedText)
                 }
                 Spacer()
-                Button(actualSize ? "Fit" : "100%") { actualSize.toggle() }
-                    .controlSize(.small)
-                Button("Open in Queue") { model.openInQueue(item) }
-                    .controlSize(.small)
+                EditorialActionPill(title: actualSize ? "Fit" : "100%", compact: true) {
+                    actualSize.toggle()
+                }
+                EditorialActionPill(title: "Open in Queue", compact: true) {
+                    model.openInQueue(item)
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.bar)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(EditorialPalette.canvasBase.opacity(0.92))
 
-            Divider()
+            EditorialRule(opacity: 0.7)
 
             ZStack {
-                Color(nsColor: .underPageBackgroundColor)
+                EditorialPalette.mediaWell
                 if let cg = fullImage {
                     if actualSize {
                         ScrollView([.horizontal, .vertical]) {
                             Image(decorative: cg, scale: 1.0)
-                                .padding(12)
+                                .padding(14)
                         }
                     } else {
                         Image(decorative: cg, scale: 1.0)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
-                            .padding(12)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .padding(14)
                     }
                 } else {
                     ProgressView()
@@ -1354,19 +1731,15 @@ struct InlinePreviewPane: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onTapGesture(count: 2) { actualSize.toggle() }
 
-            Divider()
+            EditorialRule(opacity: 0.7)
 
             HStack(spacing: 8) {
-                Button {
+                EditorialActionPill(title: "Keep", icon: FilingDestination.keep.systemImage, tint: AppTheme.emerald, compact: true) {
                     model.selection = [item.url]
                     model.keepActiveOrSelected()
-                } label: {
-                    Label("Keep", systemImage: FilingDestination.keep.systemImage)
                 }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
                 if !model.customMoveDestinations.isEmpty {
-                    Menu("Move to…") {
+                    EditorialMenuPill(label: "Move to…", icon: "folder") {
                         ForEach(model.customMoveDestinations, id: \.self) { folder in
                             Button(folder) {
                                 model.selection = [item.url]
@@ -1374,38 +1747,26 @@ struct InlinePreviewPane: View {
                             }
                         }
                     }
-                    .controlSize(.small)
                 }
-                Button {
+                EditorialActionPill(title: "Scrub", icon: "shield.lefthalf.filled", compact: true) {
                     model.activeURL = item.url
                     model.openScrubSheet()
-                } label: {
-                    Label("Scrub", systemImage: "shield.lefthalf.filled")
                 }
-                .controlSize(.small)
                 Spacer()
                 if !model.isSkipped(item) {
-                    Button {
+                    EditorialActionPill(title: "Skip", icon: "forward.end", compact: true) {
                         model.selection = [item.url]
                         model.skipActiveOrSelected()
-                    } label: {
-                        Label("Skip", systemImage: "forward.end")
                     }
-                    .controlSize(.small)
                 }
-                Button(role: .destructive) {
+                EditorialActionPill(title: "Trash", icon: "trash", tint: AppTheme.terracotta, compact: true) {
                     model.selection = [item.url]
                     model.trashActiveOrSelected()
-                } label: {
-                    Label("Trash", systemImage: "trash")
                 }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.bar)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(EditorialPalette.canvasBase.opacity(0.92))
         }
         .task(id: item.url) {
             actualSize = false
