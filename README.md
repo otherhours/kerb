@@ -40,7 +40,25 @@ swift test
 ./scripts/create-dmg.sh
 ```
 
-## Install (ad-hoc signed DMG)
+## Install
+
+### Homebrew (recommended for updates)
+
+```bash
+brew tap otherhours/tap
+brew install --cask otherhours/tap/kerb
+```
+
+Check for and install updates:
+
+```bash
+brew update && brew outdated --cask kerb
+brew upgrade --cask kerb
+```
+
+Updates stay outside the app — there is no in-app updater or background daemon.
+
+### Manual DMG (ad-hoc signed)
 
 ```bash
 hdiutil attach "kerb-<version>.dmg" -nobrowse -quiet
@@ -53,3 +71,5 @@ hdiutil detach "/Volumes/Kerb" -quiet
 ## Privacy Note
 
 OCR can miss blurry, stylized, or handwritten text, as well as faces, signatures, and QR/barcodes. Always visually inspect scrubbed images before uploading them anywhere.
+
+Kerb never phones home to GitHub for update checks or telemetry. Updates come strictly via Homebrew (`otherhours/tap`) or GitHub Releases.
