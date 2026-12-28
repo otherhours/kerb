@@ -21,3 +21,9 @@ Include as much detail as possible (steps to reproduce, macOS version, Kerb vers
 ## Privacy & Local Processing
 
 Kerb processes all images, Vision OCR, PII detection, redaction, and caching strictly locally on your Mac. No image contents or extracted text are transmitted to external servers.
+
+### Updates & Zero Phone-Home Policy
+
+- Kerb makes zero external network requests — no telemetry, analytics, crash reporters, cloud OCR, or in-app GitHub update checks.
+- Updates are intentionally kept outside the app via the `otherhours/tap` Homebrew Cask or GitHub Releases. Release DMGs are ad-hoc signed and published with SHA-256 checksums (`kerb-<version>.dmg.sha256`).
+- Kerb is currently **unsandboxed** (it does not ship an App Sandbox entitlement), so its local-only guarantee relies on making zero network calls in code.
