@@ -40,14 +40,26 @@ swift test
 ./scripts/create-dmg.sh
 ```
 
-## Install (ad-hoc signed DMG)
+## Install (ad-hoc signed, macOS 26+)
+
+Kerb builds are ad-hoc signed rather than Apple-notarized, so browser downloads trigger Gatekeeper (**Privacy & Security → Open Anyway**). Installing via `curl` avoids the browser quarantine flag and verifies the release SHA-256 checksum before copying `Kerb.app` to `/Applications`:
 
 ```bash
-hdiutil attach "kerb-<version>.dmg" -nobrowse -quiet
-cp -R "/Volumes/Kerb/Kerb.app" /Applications/
-xattr -cr /Applications/Kerb.app
-open /Applications/Kerb.app
+curl -fsSL https://raw.githubusercontent.com/otherhours/kerb/main/scripts/install.sh | bash
+```
+
+Optional flags: `curl -fsSL https://raw.githubusercontent.com/otherhours/kerb/main/scripts/install.sh | bash -s -- --no-open` (also supports `--dir "$HOME/Applications"` or a version pin like `v0.1.4`).
+
+If you prefer to inspect and run the steps directly (or already downloaded the DMG in a browser):
+
+```bash
+DMG="kerb-<version>.dmg"
+shasum -a 256 -c "${DMG}.sha256"
+hdiutil attach "$DMG" -nobrowse -quiet
+ditto "/Volumes/Kerb/Kerb.app" /Applications/Kerb.app
+xattr -dr com.apple.quarantine /Applications/Kerb.app
 hdiutil detach "/Volumes/Kerb" -quiet
+open /Applications/Kerb.app
 ```
 
 ## Privacy Note
